@@ -43,9 +43,12 @@ def test_cmor_output_paths_and_directory_restoration(tmp_path, monkeypatch, exp_
     working_directory = outdir / 'CMOR_tmp'
     rewrite = cmor_mixer.rewrite_netcdf_file_var
     temporary_outputs = []
+    temporary_inputs = []
 
     def observe_rewrite(*args, **kwargs):
         assert Path.cwd() == working_directory
+        temporary_inputs.append(Path(args[2]))
+        assert temporary_inputs[-1].is_file()
         result = rewrite(*args, **kwargs)
         temporary_outputs.append(Path(result))
         return result
@@ -83,7 +86,9 @@ def test_cmor_output_paths_and_directory_restoration(tmp_path, monkeypatch, exp_
     else:
         assert temporary_outputs[0].is_relative_to(working_directory / outpath)
         assert not temporary_outputs[0].exists()
-    assert not (working_directory / filename).exists()
+    assert len(temporary_inputs) == 1
+    assert not temporary_inputs[0].parent.exists()
+    assert input_file.exists()
     with netCDF4.Dataset(input_file) as source, netCDF4.Dataset(output) as target:
         np.testing.assert_array_equal(target['tas'][:], source['tas'][:])
         assert target.mip_era.upper() == config['mip_era'].upper()

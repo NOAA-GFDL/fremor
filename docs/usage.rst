@@ -78,7 +78,7 @@ When ``fremor run`` (or a ``fremor yaml`` call that dispatches to ``run``) enter
 the CMOR rewrite path, it gives CMOR a logfile path. If
 ``fremor.cmor_constants.CMOR_LOG`` is set, that explicit path is used; otherwise
 ``fremor`` falls back to a per-file ``.log`` path derived from the temporary
-``.nc`` file being rewritten.
+``.nc`` filename, kept in ``CMOR_tmp`` outside the disposable input directory.
 
 After ``cmor.close()`` fully tears down the CMOR module, ``fremor`` re-reads that
 CMOR logfile for ``INFO``-or-more-verbose runs (``-v``, ``-vv``, ``-vvv``) and
@@ -86,6 +86,18 @@ forwards each line through the standard ``fremor`` logger. It then renames the
 CMOR logfile to match the produced NetCDF filename (``*.nc`` → ``*.log``), and if
 the output first landed under ``CMOR_tmp/``, the ``.log`` file is moved alongside
 the final CMORized output file.
+
+Temporary Working Copies
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Each input file's science, surface-pressure, and tripolar statics copies live in a unique
+``CMOR_tmp/inputs-*`` directory. That directory is removed after the attempt, including
+when preparation, CMORization, or output relocation raises an error or the run is interrupted
+with Ctrl-C. Source files and the reusable ocean statics cache are not removed.
+
+CMOR outputs and diagnostic logs stay outside this disposable directory. Failed output
+relocation therefore preserves the generated output for recovery. Cleanup does not sweep
+pre-existing files or directories from earlier runs.
 
 Additional Resources
 --------------------

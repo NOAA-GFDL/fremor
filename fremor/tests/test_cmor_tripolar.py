@@ -339,6 +339,10 @@ def test_staggered_tripolar_run(tmp_path, monkeypatch, cmip7_exp_config,
         assert cached[0].read_bytes() == statics_nc.read_bytes()
     outputs = list(outdir.rglob(f'{var_name}_*.nc'))
     assert len(outputs) == 1
+    assert not list((outdir / 'CMOR_tmp').rglob('*.nc'))
+    assert not list((outdir / 'CMOR_tmp').glob('inputs-*'))
+    assert data_nc.exists()
+    assert statics_nc.exists()
     with netCDF4.Dataset(outputs[0]) as ds:
         np.testing.assert_array_equal(np.ma.getmaskarray(ds.variables[var_name][:]),
                                       np.ma.getmaskarray(values))

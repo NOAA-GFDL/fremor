@@ -38,6 +38,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+from tempfile import TemporaryDirectory
 import uuid
 from typing import Optional, List, Dict, Any
 
@@ -937,91 +938,85 @@ def cmorize_target_var_files(indir: str = None,
                 skipped_files.append(nc_fls[i])
                 continue
 
-        # create a copy of the input file with local var name into the work directory
-        nc_file_work = f'{tmp_dir}{name_of_set}.{iso_datetime}.{local_var}.nc'
+        # Isolate disposable inputs (including injected statics) from outputs and diagnostics.
+        with TemporaryDirectory(prefix='inputs-', dir=tmp_dir) as input_dir:
+            nc_file_work = f'{input_dir}/{name_of_set}.{iso_datetime}.{local_var}.nc'
 
-        fre_logger.info('nc_file_work = %s', nc_file_work)
-        shutil.copy(nc_fls[i], nc_file_work)
-        apply_reduce(nc_file_work, local_var, reduce)
+            fre_logger.info('nc_file_work = %s', nc_file_work)
+            shutil.copy(nc_fls[i], nc_file_work)
+            apply_reduce(nc_file_work, local_var, reduce)
 
-        # if a ps file is found, we'll copy it to the work directory too. time-invariant fields
-        # have no surface-pressure companion
-        nc_ps_file, ps_var, ps_searched = (None, 'ps', None) if static_file is not None else \
-            find_ps_companion(nc_fls[i], local_var, ps_source, ps_fallback)
-        nc_ps_file_work = None
-        if nc_ps_file is not None and Path(nc_ps_file).resolve() != Path(nc_fls[i]).resolve():
-            nc_ps_file_work = f'{tmp_dir}{Path(nc_ps_file).name}'
-            fre_logger.info('nc_ps_file_work = %s', nc_ps_file_work)
-            shutil.copy(nc_ps_file, nc_ps_file_work)
+            # if a ps file is found, we'll copy it to the work directory too. time-invariant fields
+            # have no surface-pressure companion
+            nc_ps_file, ps_var, ps_searched = (None, 'ps', None) if static_file is not None else \
+                find_ps_companion(nc_fls[i], local_var, ps_source, ps_fallback)
+            nc_ps_file_work = None
+            if nc_ps_file is not None and Path(nc_ps_file).resolve() != Path(nc_fls[i]).resolve():
+                nc_ps_file_work = f'{input_dir}/{Path(nc_ps_file).name}'
+                fre_logger.info('nc_ps_file_work = %s', nc_ps_file_work)
+                shutil.copy(nc_ps_file, nc_ps_file_work)
 
-        # now we have a file in our targets, point CMOR to the configs and the input file(s)
-        cmor_logfile = _cmor_logfile_for_attempt(nc_file_work)
-        # CMOR resolves a relative experiment outpath against the working directory in every era.
-        fre_logger.debug('CMOR working directory: %s', tmp_dir)
-        with chdir(tmp_dir):
-            fre_logger.info('calling rewrite_netcdf_file_var')
-            try:
-                local_file_name = rewrite_netcdf_file_var(mip_var_cfgs,
-                                                          local_var,
-                                                          nc_file_work,
-                                                          target_var,
-                                                          json_exp_config,
-                                                          json_table_config,
-                                                          prev_path=nc_fls[i],
-                                                          ps_file=nc_ps_file_work,
-                                                          ps_var=ps_var,
-                                                          ps_searched=ps_searched,
-                                                          exp_overrides=exp_overrides,
-                                                          cmor_logfile=cmor_logfile,
-                                                          ocean_statics_file=ocean_statics_file,
-                                                          ocean_statics_dir=ocean_statics_dir )
-            except Exception as exc:
-                if Path(cmor_logfile).exists():
-                    fre_logger.info('CMOR logfile for this attempt: %s', cmor_logfile)
-                    _pprint_cmor_logfile(cmor_logfile, None)
-                raise RuntimeError(
-                    'problem with rewrite_netcdf_file_var. '
-                    f'exc={exc}') from exc
+            # Keep diagnostics outside the disposable input directory, including on failure.
+            cmor_logfile = _cmor_logfile_for_attempt(f'{tmp_dir}{Path(nc_file_work).name}')
+            # CMOR resolves a relative experiment outpath against the working directory in every era.
+            fre_logger.debug('CMOR working directory: %s', tmp_dir)
+            with chdir(tmp_dir):
+                fre_logger.info('calling rewrite_netcdf_file_var')
+                try:
+                    local_file_name = rewrite_netcdf_file_var(mip_var_cfgs,
+                                                              local_var,
+                                                              nc_file_work,
+                                                              target_var,
+                                                              json_exp_config,
+                                                              json_table_config,
+                                                              prev_path=nc_fls[i],
+                                                              ps_file=nc_ps_file_work,
+                                                              ps_var=ps_var,
+                                                              ps_searched=ps_searched,
+                                                              exp_overrides=exp_overrides,
+                                                              cmor_logfile=cmor_logfile,
+                                                              ocean_statics_file=ocean_statics_file,
+                                                              ocean_statics_dir=ocean_statics_dir )
+                except Exception as exc:
+                    if Path(cmor_logfile).exists():
+                        fre_logger.info('CMOR logfile for this attempt: %s', cmor_logfile)
+                        _pprint_cmor_logfile(cmor_logfile, None)
+                    raise RuntimeError(
+                        'problem with rewrite_netcdf_file_var. '
+                        f'exc={exc}') from exc
 
-        fre_logger.info('local_file_name = %s', local_file_name)
-        filename = local_file_name.replace('/CMOR_tmp/','/')
-        fre_logger.info('filename = %s', filename)
+            fre_logger.info('local_file_name = %s', local_file_name)
+            filename = local_file_name.replace('/CMOR_tmp/','/')
+            fre_logger.info('filename = %s', filename)
 
-        # the final output file directory will be...
-        filedir = Path(filename).parent
-        fre_logger.info('FINAL OUTPUT FILE DIR WILL BE filedir = %s', filedir)
-        os.makedirs(filedir, exist_ok=True)
+            # the final output file directory will be...
+            filedir = Path(filename).parent
+            fre_logger.info('FINAL OUTPUT FILE DIR WILL BE filedir = %s', filedir)
+            os.makedirs(filedir, exist_ok=True)
 
-        if Path(local_file_name).resolve() == Path(filename).resolve():
-            # cmor.close(), with create_subdirectories enabled, sometimes writes the output file
-            # directly to its final DRS location (no /CMOR_tmp/ in the returned path) rather than
-            # into the tmp_dir this function expects to relocate from. When that happens the file
-            # is already where it needs to be, and 'mv'-ing it onto itself would just fail.
-            fre_logger.info('cmor already wrote the final output file directly to %s; nothing to move',
-                            filename)
-        else:
-            mv_cmd = f'mv {local_file_name} {filedir}'
-            fre_logger.info('moving files...\n%s', mv_cmd)
-            subprocess.run(mv_cmd, shell=True, check=True)
+            if Path(local_file_name).resolve() == Path(filename).resolve():
+                # cmor.close(), with create_subdirectories enabled, sometimes writes the output file
+                # directly to its final DRS location (no /CMOR_tmp/ in the returned path) rather than
+                # into the tmp_dir this function expects to relocate from. When that happens the file
+                # is already where it needs to be, and 'mv'-ing it onto itself would just fail.
+                fre_logger.info('cmor already wrote the final output file directly to %s; nothing to move',
+                                filename)
+            else:
+                mv_cmd = f'mv {local_file_name} {filedir}'
+                fre_logger.info('moving files...\n%s', mv_cmd)
+                subprocess.run(mv_cmd, shell=True, check=True)
 
-            try:
-                local_log_name = Path(local_file_name).with_suffix('.log')
-                if local_log_name.exists():
-                    mv_log_cmd = f"mv {local_log_name} {filedir}"
-                    subprocess.run(mv_log_cmd, shell=True, check=True)
-            except (OSError, subprocess.SubprocessError) as exc:
-                fre_logger.warning(
-                    'could not move cmor_logfile next to cmorized file, but moving on. '
-                    'exception was:\nexc = %s',
-                    exc,
-                )
-
-        # delete files in work dirs
-        if Path(nc_file_work).exists():
-            Path(nc_file_work).unlink()
-
-        if nc_ps_file_work is not None and Path(nc_ps_file_work).exists():
-            Path(nc_ps_file_work).unlink()
+                try:
+                    local_log_name = Path(local_file_name).with_suffix('.log')
+                    if local_log_name.exists():
+                        mv_log_cmd = f"mv {local_log_name} {filedir}"
+                        subprocess.run(mv_log_cmd, shell=True, check=True)
+                except (OSError, subprocess.SubprocessError) as exc:
+                    fre_logger.warning(
+                        'could not move cmor_logfile next to cmorized file, but moving on. '
+                        'exception was:\nexc = %s',
+                        exc,
+                    )
 
         if run_one_mode:
             fre_logger.warning('run_one_mode is True!!!!')
