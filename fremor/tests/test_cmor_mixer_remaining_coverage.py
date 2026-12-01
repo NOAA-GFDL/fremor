@@ -300,6 +300,9 @@ def test_cmorize_failure_does_not_print_stale_cmor_log(
     outdir = tmp_path / 'out'
     tmp_dir = outdir / 'CMOR_tmp'
     tmp_dir.mkdir(parents=True)
+    (indir / 'set.20000101.ps.nc').write_bytes(b'pressure input')
+    unrelated_file = tmp_dir / 'unrelated.nc'
+    unrelated_file.write_bytes(b'keep this file')
     exp_config = tmp_path / 'exp.json'
     exp_config.write_text(json.dumps({'outpath': 'CMIP6'}), encoding='utf-8')
     stale_log = tmp_dir / 'set.20000101.tas.log'
@@ -336,6 +339,11 @@ def test_cmorize_failure_does_not_print_stale_cmor_log(
     assert len(current_logs) == 1
     assert current_logs[0].exists() is write_current_log
     assert ('current CMOR diagnostic' in caplog.text) is write_current_log
+    assert (indir / 'set.20000101.tas.nc').read_bytes() == b'input'
+    assert (indir / 'set.20000101.ps.nc').read_bytes() == b'pressure input'
+    assert list(tmp_dir.rglob('*.nc')) == [unrelated_file]
+    assert unrelated_file.read_bytes() == b'keep this file'
+    assert not list(tmp_dir.glob('inputs-*'))
 
 
 def _write_sos_config(tmp_path, input_path, outdir):

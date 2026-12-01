@@ -176,19 +176,27 @@ Directory changing in Python is not transient by default — if the interpreter 
 the result of ``os.getcwd()`` later in the program may change to an unexpected value, leading to
 difficult bugs.
 
-If you must use directory changing instead of managing directory targets explicitly as ``pathlib.Path``
-instances, use the following pattern to safely ``chdir`` and ``chdir`` back:
+If you must change directories instead of managing targets explicitly as ``pathlib.Path``
+instances, use ``contextlib.chdir`` to restore the caller's directory on both success and failure:
 
 .. code-block:: python
 
-   go_back_here = os.getcwd()
-   try:
-       os.chdir(target_dir)
-       # DO STUFF AFTER CHDIR HERE
-   except Exception as exc:
-       raise RuntimeError('some error explaining what went wrong') from exc
-   finally:
-       os.chdir(go_back_here)
+   from contextlib import chdir
+
+   with chdir(target_dir):
+       # Work that requires target_dir as the working directory.
+       ...
+
+``cmorize_target_var_files`` needs this scope because CMOR resolves a relative experiment
+``outpath`` (including ``"."``) against the working directory in CMIP6, CMIP6Plus, and CMIP7.
+Using ``<outdir>/CMOR_tmp`` keeps those outputs under the requested ``--outdir``; after
+CMOR finishes, fremor moves them out of ``CMOR_tmp``. An absolute ``outpath`` still writes
+to that absolute location, bypassing ``--outdir``. Use a relative value in experiment configs
+to keep output beneath ``--outdir``.
+
+The context manager restores the directory but does not make the change thread-local:
+the process working directory is shared. Do not use this scope concurrently in threads
+or across asynchronous yields.
 
 
 ``MANIFEST.in``

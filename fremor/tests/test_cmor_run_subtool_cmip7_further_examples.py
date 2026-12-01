@@ -120,11 +120,14 @@ CMOR_CREATES_DIR_BASE_CMIP7 = (
 )
 def test_case_cmip7(  # pylint: disable=too-many-arguments,too-many-positional-arguments
     testfile_dir, table, opt_var_name, grid_label, start, calendar,
-    tmp_path,
+    tmp_path, monkeypatch,
 ):
     """
     Run cmor_run_subtool for a single CMIP7 variable and assert output exists.
     """
+    if opt_var_name == 'sos':
+        monkeypatch.setattr('fremor.cmor_tripolar.find_gold_ocean_statics_file',
+                            lambda **kw: None)
     target_var_name = opt_var_name
     varlist = CMORBITE_VARLIST
     if opt_var_name == 'ch4global':

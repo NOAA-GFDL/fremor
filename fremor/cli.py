@@ -340,8 +340,13 @@ def find(varlist, table_config_dir, opt_var_name):
                      'frequency, it sets the frequency CMOR expects. If not given, the frequency in the ' + \
                      'experiment configuration file is used.',
               required = False)
+@click.option('--ocean-statics-file', type=str, default=None,
+              help='Tripolar ocean statics file to use instead of the default archived gold file.')
+@click.option('--ocean-statics-dir', type=str, default=None,
+              help='Scratch root for cached tripolar ocean statics. Default: /net2/<user>.')
 def run(indir, varlist, table_config, exp_config, outdir, run_one, opt_var_name,
-        grid_label, grid_desc, nom_res, start, stop, calendar, freq):
+        grid_label, grid_desc, nom_res, start, stop, calendar, freq,
+        ocean_statics_file, ocean_statics_dir):
     """
     Rewrite climate model output files with CMIP-compliant metadata for down-stream publishing
     """
@@ -362,7 +367,9 @@ def run(indir, varlist, table_config, exp_config, outdir, run_one, opt_var_name,
         start = start,
         stop = stop,
         calendar_type = calendar,
-        freq = freq
+        freq = freq,
+        ocean_statics_file = ocean_statics_file,
+        ocean_statics_dir = ocean_statics_dir
     )
 
 

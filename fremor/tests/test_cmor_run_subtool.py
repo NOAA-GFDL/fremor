@@ -323,11 +323,10 @@ def test_setup_fre_cmor_run_subtool_case2(capfd):
 
     #assert not Path(OUTDIR).exists()    # VERY ANNOYING !!! FYI WARNING TODO
 
-    # make a copy of the usual test file.
-    if not Path(FULL_INPUTFILE_DIFF).exists():
-        shutil.copy(
-            Path(FULL_INPUTFILE),
-            Path(FULL_INPUTFILE_DIFF) )
+    # Recreate the mismatch fixture: CMIP7 tests rename its internal variable to sosV2.
+    shutil.copy(
+        Path(FULL_INPUTFILE),
+        Path(FULL_INPUTFILE_DIFF) )
     assert Path(FULL_INPUTFILE_DIFF).exists()
     _out, _err = capfd.readouterr()
 

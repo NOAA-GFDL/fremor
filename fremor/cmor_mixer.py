@@ -29,6 +29,7 @@ Functions
 """
 
 
+from contextlib import chdir
 import glob
 import json
 import logging
@@ -37,6 +38,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+from tempfile import TemporaryDirectory
 import uuid
 from typing import Optional, List, Dict, Any
 
@@ -230,7 +232,9 @@ def rewrite_netcdf_file_var( mip_var_cfgs: dict = None,
                              ps_var: str = 'ps',
                              ps_searched: Optional[List[str]] = None,
                              exp_overrides: Optional[Dict[str, str]] = None,
-                             cmor_logfile: Optional[str] = None ) -> str:
+                             cmor_logfile: Optional[str] = None,
+                             ocean_statics_file: Optional[str] = None,
+                             ocean_statics_dir: Optional[str] = None ) -> str:
     """
     Rewrite the input NetCDF file for a target variable in a CMIP-compliant manner and write output using CMOR.
 
@@ -258,6 +262,10 @@ def rewrite_netcdf_file_var( mip_var_cfgs: dict = None,
     :param exp_overrides: Attributes set on CMOR's dataset over the experiment config's, e.g. the
                           cmor yaml's gridding, calendar and (CMIP7) frequency. See ``cmor_run_subtool``.
     :type exp_overrides: dict, optional
+    :param ocean_statics_file: Tripolar ocean statics source; see ``load_tripolar_grid``.
+    :type ocean_statics_file: str, optional
+    :param ocean_statics_dir: Scratch root for cached tripolar ocean statics.
+    :type ocean_statics_dir: str, optional
     :raises ValueError: If unsupported vertical dimensions or inconsistent grid dimensions are found.
     :raises FileNotFoundError: If required statics file for tripolar ocean grid is missing, or if
                                hybrid-sigma data has no surface-pressure file.
@@ -297,12 +305,6 @@ def rewrite_netcdf_file_var( mip_var_cfgs: dict = None,
     wavelength_axis = scalar_wavelength_axis(ds, local_var, target_var, mip_var_cfgs)
     var_dim_with_scalars = var_dim + len(scalar_coords) + int(wavelength_axis is not None)
 
-    # CMORizing ocean grids are implemented only for scalar quantities valued at the central T/h-point of the grid cell.
-    # https://en.wikipedia.org/wiki/Arakawa_grids heavily consulted for this work.
-    # we also need to do:
-    # - ice tripolar cases
-    # - vector cases (quantities valued on edges in B/C/D for ocean and ice)
-    # - probably others that i cannot currently fathom but will bump into.
     fre_logger.info('checking input netcdf file for oceangrid condition')
     uses_ocean_grid = check_dataset_for_ocean_grid(ds)
     if uses_ocean_grid:
@@ -422,7 +424,10 @@ def rewrite_netcdf_file_var( mip_var_cfgs: dict = None,
     xh, yh = None, None
     xh_bnds, yh_bnds = None, None
     if process_tripolar_data:
-        tripolar_grid = load_tripolar_grid(ds=ds, netcdf_file=netcdf_file, prev_path=prev_path)
+        tripolar_grid = load_tripolar_grid(ds=ds, netcdf_file=netcdf_file, prev_path=prev_path,
+                                           local_var=local_var,
+                                           ocean_statics_file=ocean_statics_file,
+                                           ocean_statics_dir=ocean_statics_dir)
         lat      = tripolar_grid['lat']
         lon      = tripolar_grid['lon']
         lat_bnds = tripolar_grid['lat_bnds']
@@ -833,7 +838,9 @@ def cmorize_target_var_files(indir: str = None,
                              existing_outputs: Optional[List[Path]] = None,
                              reduce: Optional[str] = None,
                              static_file: Optional[str] = None,
-                             exp_overrides: Optional[Dict[str, str]] = None):
+                             exp_overrides: Optional[Dict[str, str]] = None,
+                             ocean_statics_file: Optional[str] = None,
+                             ocean_statics_dir: Optional[str] = None):
     """
     CMORize a target variable across all NetCDF files in a directory.
 
@@ -875,6 +882,10 @@ def cmorize_target_var_files(indir: str = None,
     :param exp_overrides: Attributes set on CMOR's dataset over the experiment config's, see
                           ``rewrite_netcdf_file_var``.
     :type exp_overrides: dict, optional
+    :param ocean_statics_file: Tripolar ocean statics source; see ``load_tripolar_grid``.
+    :type ocean_statics_file: str, optional
+    :param ocean_statics_dir: Scratch root for cached tripolar ocean statics.
+    :type ocean_statics_dir: str, optional
     :raises ValueError: See function body for details.
     :raises OSError: See function body for details.
     :raises Exception: See function body for details.
@@ -927,99 +938,85 @@ def cmorize_target_var_files(indir: str = None,
                 skipped_files.append(nc_fls[i])
                 continue
 
-        # create a copy of the input file with local var name into the work directory
-        nc_file_work = f'{tmp_dir}{name_of_set}.{iso_datetime}.{local_var}.nc'
+        # Isolate disposable inputs (including injected statics) from outputs and diagnostics.
+        with TemporaryDirectory(prefix='inputs-', dir=tmp_dir) as input_dir:
+            nc_file_work = f'{input_dir}/{name_of_set}.{iso_datetime}.{local_var}.nc'
 
-        fre_logger.info('nc_file_work = %s', nc_file_work)
-        shutil.copy(nc_fls[i], nc_file_work)
-        apply_reduce(nc_file_work, local_var, reduce)
+            fre_logger.info('nc_file_work = %s', nc_file_work)
+            shutil.copy(nc_fls[i], nc_file_work)
+            apply_reduce(nc_file_work, local_var, reduce)
 
-        # if a ps file is found, we'll copy it to the work directory too. time-invariant fields
-        # have no surface-pressure companion
-        nc_ps_file, ps_var, ps_searched = (None, 'ps', None) if static_file is not None else \
-            find_ps_companion(nc_fls[i], local_var, ps_source, ps_fallback)
-        nc_ps_file_work = None
-        if nc_ps_file is not None and Path(nc_ps_file).resolve() != Path(nc_fls[i]).resolve():
-            nc_ps_file_work = f'{tmp_dir}{Path(nc_ps_file).name}'
-            fre_logger.info('nc_ps_file_work = %s', nc_ps_file_work)
-            shutil.copy(nc_ps_file, nc_ps_file_work)
+            # if a ps file is found, we'll copy it to the work directory too. time-invariant fields
+            # have no surface-pressure companion
+            nc_ps_file, ps_var, ps_searched = (None, 'ps', None) if static_file is not None else \
+                find_ps_companion(nc_fls[i], local_var, ps_source, ps_fallback)
+            nc_ps_file_work = None
+            if nc_ps_file is not None and Path(nc_ps_file).resolve() != Path(nc_fls[i]).resolve():
+                nc_ps_file_work = f'{input_dir}/{Path(nc_ps_file).name}'
+                fre_logger.info('nc_ps_file_work = %s', nc_ps_file_work)
+                shutil.copy(nc_ps_file, nc_ps_file_work)
 
-        # now we have a file in our targets, point CMOR to the configs and the input file(s)
-        make_cmor_write_here = tmp_dir
-        cmor_logfile = _cmor_logfile_for_attempt(nc_file_work)
-        gotta_go_back_here = os.getcwd()
-        try:
-            fre_logger.warning('changing directory to: \n%s', make_cmor_write_here)
-            os.chdir(make_cmor_write_here)
-        except Exception as exc: #uncovered
-            raise OSError(f'(cmorize_target_var_files) could not chdir to {make_cmor_write_here}') from exc
+            # Keep diagnostics outside the disposable input directory, including on failure.
+            cmor_logfile = _cmor_logfile_for_attempt(f'{tmp_dir}{Path(nc_file_work).name}')
+            # CMOR resolves a relative experiment outpath against the working directory in every era.
+            fre_logger.debug('CMOR working directory: %s', tmp_dir)
+            with chdir(tmp_dir):
+                fre_logger.info('calling rewrite_netcdf_file_var')
+                try:
+                    local_file_name = rewrite_netcdf_file_var(mip_var_cfgs,
+                                                              local_var,
+                                                              nc_file_work,
+                                                              target_var,
+                                                              json_exp_config,
+                                                              json_table_config,
+                                                              prev_path=nc_fls[i],
+                                                              ps_file=nc_ps_file_work,
+                                                              ps_var=ps_var,
+                                                              ps_searched=ps_searched,
+                                                              exp_overrides=exp_overrides,
+                                                              cmor_logfile=cmor_logfile,
+                                                              ocean_statics_file=ocean_statics_file,
+                                                              ocean_statics_dir=ocean_statics_dir )
+                except Exception as exc:
+                    if Path(cmor_logfile).exists():
+                        fre_logger.info('CMOR logfile for this attempt: %s', cmor_logfile)
+                        _pprint_cmor_logfile(cmor_logfile, None)
+                    raise RuntimeError(
+                        'problem with rewrite_netcdf_file_var. '
+                        f'exc={exc}') from exc
 
-        fre_logger.info('calling rewrite_netcdf_file_var')
-        try:
-            local_file_name = rewrite_netcdf_file_var(mip_var_cfgs,
-                                                      local_var,
-                                                      nc_file_work,
-                                                      target_var,
-                                                      json_exp_config,
-                                                      json_table_config,
-                                                      prev_path=nc_fls[i],
-                                                      ps_file=nc_ps_file_work,
-                                                      ps_var=ps_var,
-                                                      ps_searched=ps_searched,
-                                                      exp_overrides=exp_overrides,
-                                                      cmor_logfile=cmor_logfile )
-        except Exception as exc:
-            if Path(cmor_logfile).exists():
-                fre_logger.info('CMOR logfile for this attempt: %s', cmor_logfile)
-                _pprint_cmor_logfile(cmor_logfile, None)
-            raise RuntimeError(
-                'problem with rewrite_netcdf_file_var. '
-                f'exc={exc}\n'
-                'exiting and executing finally block.') from exc
-        finally:  # should always execute, errors or not!
-            fre_logger.warning('finally, changing directory to: \n%s', gotta_go_back_here)
-            os.chdir(gotta_go_back_here)
+            fre_logger.info('local_file_name = %s', local_file_name)
+            filename = local_file_name.replace('/CMOR_tmp/','/')
+            fre_logger.info('filename = %s', filename)
 
-        # the previous chdir by this point is undone
-        fre_logger.info('local_file_name = %s', local_file_name)
-        filename = local_file_name.replace('/CMOR_tmp/','/')
-        fre_logger.info('filename = %s', filename)
+            # the final output file directory will be...
+            filedir = Path(filename).parent
+            fre_logger.info('FINAL OUTPUT FILE DIR WILL BE filedir = %s', filedir)
+            os.makedirs(filedir, exist_ok=True)
 
-        # the final output file directory will be...
-        filedir = Path(filename).parent
-        fre_logger.info('FINAL OUTPUT FILE DIR WILL BE filedir = %s', filedir)
-        os.makedirs(filedir, exist_ok=True)
+            if Path(local_file_name).resolve() == Path(filename).resolve():
+                # cmor.close(), with create_subdirectories enabled, sometimes writes the output file
+                # directly to its final DRS location (no /CMOR_tmp/ in the returned path) rather than
+                # into the tmp_dir this function expects to relocate from. When that happens the file
+                # is already where it needs to be, and 'mv'-ing it onto itself would just fail.
+                fre_logger.info('cmor already wrote the final output file directly to %s; nothing to move',
+                                filename)
+            else:
+                mv_cmd = f'mv {local_file_name} {filedir}'
+                fre_logger.info('moving files...\n%s', mv_cmd)
+                subprocess.run(mv_cmd, shell=True, check=True)
 
-        if Path(local_file_name).resolve() == Path(filename).resolve():
-            # cmor.close(), with create_subdirectories enabled, sometimes writes the output file
-            # directly to its final DRS location (no /CMOR_tmp/ in the returned path) rather than
-            # into the tmp_dir this function expects to relocate from. When that happens the file
-            # is already where it needs to be, and 'mv'-ing it onto itself would just fail.
-            fre_logger.info('cmor already wrote the final output file directly to %s; nothing to move',
-                            filename)
-        else:
-            mv_cmd = f'mv {local_file_name} {filedir}'
-            fre_logger.info('moving files...\n%s', mv_cmd)
-            subprocess.run(mv_cmd, shell=True, check=True)
-
-            try:
-                local_log_name = Path(local_file_name).with_suffix('.log')
-                if local_log_name.exists():
-                    mv_log_cmd = f"mv {local_log_name} {filedir}"
-                    subprocess.run(mv_log_cmd, shell=True, check=True)
-            except (OSError, subprocess.SubprocessError) as exc:
-                fre_logger.warning(
-                    'could not move cmor_logfile next to cmorized file, but moving on. '
-                    'exception was:\nexc = %s',
-                    exc,
-                )
-
-        # delete files in work dirs
-        if Path(nc_file_work).exists():
-            Path(nc_file_work).unlink()
-
-        if nc_ps_file_work is not None and Path(nc_ps_file_work).exists():
-            Path(nc_ps_file_work).unlink()
+                try:
+                    local_log_name = Path(local_file_name).with_suffix('.log')
+                    if local_log_name.exists():
+                        mv_log_cmd = f"mv {local_log_name} {filedir}"
+                        subprocess.run(mv_log_cmd, shell=True, check=True)
+                except (OSError, subprocess.SubprocessError) as exc:
+                    fre_logger.warning(
+                        'could not move cmor_logfile next to cmorized file, but moving on. '
+                        'exception was:\nexc = %s',
+                        exc,
+                    )
 
         if run_one_mode:
             fre_logger.warning('run_one_mode is True!!!!')
@@ -1045,7 +1042,9 @@ def cmorize_all_variables_in_dir(vars_to_run: Dict[str, Any],
                                  existing_outputs: Optional[List[Path]] = None,
                                  var_reduce: Optional[Dict[str, str]] = None,
                                  static_file: Optional[str] = None,
-                                 exp_overrides: Optional[Dict[str, str]] = None) -> int:
+                                 exp_overrides: Optional[Dict[str, str]] = None,
+                                 ocean_statics_file: Optional[str] = None,
+                                 ocean_statics_dir: Optional[str] = None) -> int:
     """
     CMORize all variables in a directory according to a variable mapping.
 
@@ -1080,6 +1079,10 @@ def cmorize_all_variables_in_dir(vars_to_run: Dict[str, Any],
     :param exp_overrides: Attributes set on CMOR's dataset over the experiment config's, see
                           ``rewrite_netcdf_file_var``.
     :type exp_overrides: dict, optional
+    :param ocean_statics_file: Tripolar ocean statics source; see ``load_tripolar_grid``.
+    :type ocean_statics_file: str, optional
+    :param ocean_statics_dir: Scratch root for cached tripolar ocean statics.
+    :type ocean_statics_dir: str, optional
     :return: 0 if last file processed was successful, 1 if last file processed failed, -1 if no files were processed.
     :rtype: int
 
@@ -1106,7 +1109,9 @@ def cmorize_all_variables_in_dir(vars_to_run: Dict[str, Any],
                                      ps_source=ps_source, ps_fallback=ps_fallback,
                                      existing_outputs=existing_outputs,
                                      reduce=(var_reduce or {}).get(local_var),
-                                     static_file=static_file, exp_overrides=exp_overrides)
+                                     static_file=static_file, exp_overrides=exp_overrides,
+                                     ocean_statics_file=ocean_statics_file,
+                                     ocean_statics_dir=ocean_statics_dir)
             return_status = 0
         except Exception as exc:
             return_status = 1
@@ -1155,7 +1160,9 @@ def cmor_run_subtool(indir: str = None,
                      ps_source: Optional[Dict[str, str]] = None,
                      ps_fallback: Optional[Dict[str, str]] = None,
                      skip_existing: bool = False,
-                     freq: Optional[str] = None) -> int:
+                     freq: Optional[str] = None,
+                     ocean_statics_file: Optional[str] = None,
+                     ocean_statics_dir: Optional[str] = None) -> int:
     """
     Main entry point for CMORization workflow, steering all routines in this file.
 
@@ -1204,6 +1211,11 @@ def cmor_run_subtool(indir: str = None,
     :param freq: FRE-bronx frequency of the input data, e.g. 'monthly'. For CMIP7 it sets the dataset's
                  ``frequency``, see ``rewrite_netcdf_file_var``. If None, the exp config's is used.
     :type freq: str, optional
+    :param ocean_statics_file: Tripolar ocean statics source; otherwise use the default gold file.
+        Only used when native tripolar coordinates need to be supplied.
+    :type ocean_statics_file: str, optional
+    :param ocean_statics_dir: Scratch root for cached tripolar ocean statics; defaults to ``/net2/<user>``.
+    :type ocean_statics_dir: str, optional
     :raises ValueError: If required parameters are missing or inconsistent.
     :raises FileNotFoundError: If required files do not exist.
     :return: 0 if successful.
@@ -1220,6 +1232,12 @@ def cmor_run_subtool(indir: str = None,
                         f'[{indir}, {json_table_config}, {json_exp_config}, {outdir}]')
     if json_var_list is None and not opt_var_name:
         raise ValueError('json_var_list is required unless opt_var_name is provided')
+
+    # Resolve before entering CMOR_tmp; these settings do not affect regular lat/lon grids.
+    if ocean_statics_file is not None:
+        ocean_statics_file = str(Path(ocean_statics_file).expanduser().resolve())
+    if ocean_statics_dir is not None:
+        ocean_statics_dir = str(Path(ocean_statics_dir).expanduser().resolve())
 
     # CHECK existence of the exp-specific metadata file
     if Path(json_exp_config).exists():
@@ -1428,4 +1446,6 @@ def cmor_run_subtool(indir: str = None,
                                          outdir, mip_var_cfgs, json_table_config, run_one_mode,
                                          ps_source=ps_source, ps_fallback=ps_fallback,
                                          existing_outputs=existing_outputs, var_reduce=var_reduce,
-                                         static_file=static_file, exp_overrides=exp_overrides )
+                                         static_file=static_file, exp_overrides=exp_overrides,
+                                         ocean_statics_file=ocean_statics_file,
+                                         ocean_statics_dir=ocean_statics_dir )

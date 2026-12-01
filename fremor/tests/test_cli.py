@@ -471,6 +471,19 @@ def test_cli_fremor_run_help():
     result = runner.invoke(fremor, args=['run', '--help'])
     assert result.exit_code == 0
 
+
+@patch('fremor.cli.cmor_run_subtool')
+def test_cli_fremor_run_ocean_statics_options(mock_subtool):
+    """tripolar-only source and scratch options are forwarded to the run pipeline"""
+    result = runner.invoke(fremor, args=[
+        'run', '-d', 'input', '-r', 'table.json', '-p', 'experiment.json', '-o', 'output',
+        '--opt-var-name', 'sos', '--ocean-statics-file', 'chosen_grid.nc',
+        '--ocean-statics-dir', 'scratch',
+    ])
+    assert result.exit_code == 0
+    assert mock_subtool.call_args.kwargs['ocean_statics_file'] == 'chosen_grid.nc'
+    assert mock_subtool.call_args.kwargs['ocean_statics_dir'] == 'scratch'
+
 def test_cli_fremor_run_opt_dne():
     """ fremor run optionDNE """
     result = runner.invoke(fremor, args=['run', 'optionDNE'])

@@ -60,6 +60,8 @@ workflows are supported. Available subcommands:
    - ``--start TEXT`` — Minimum year (``YYYY``)
    - ``--stop TEXT`` — Maximum year (``YYYY``)
    - ``--calendar TEXT`` — Calendar type
+   - ``--ocean-statics-file TEXT`` — Tripolar ocean statics source instead of the default archived gold file; not used for regular latitude/longitude data
+   - ``--ocean-statics-dir TEXT`` — Scratch root for cached tripolar ocean statics (default: ``/net2/<user>``)
 * Example: ``fremor run --run_one -g gr --nom_res "10000 km" -d input/ --varlist varlist.json -r CMIP6_Omon.json -p exp_config.json -o output/``
 
 ``yaml``
@@ -67,6 +69,7 @@ workflows are supported. Available subcommands:
 
 * Processes YAML configuration to CMORize multiple directories/tables
 * Expects a self-contained CMOR YAML file
+* Optional ``cmor.tripolar_ocean.statics_file`` and ``cmor.tripolar_ocean.staging_dir`` select a tripolar ocean statics source and scratch root, equivalent to ``run``'s ocean-statics options
 * A table_target with ``disabled: true`` is skipped entirely (logged, not processed) — toggle it from ``fremor map``'s MIP-table tree, or hand-edit the yaml
 * Minimal Syntax: ``fremor yaml -y [yamlfile] [options]``
 * Required Options:
@@ -190,6 +193,7 @@ workflows are supported. Available subcommands:
    - ``--check-dims`` — For each one-to-one mapping, compare a representative input file's vertical dimension with the MIP-table definition and check for required hybrid-sigma ``ps`` companion files. For CMIP7, also check that each lat-lon variable's input grid matches the grid label CMOR will write (the table target's ``gridding.grid_label``, else the experiment config's), as registered in the `Essential Model Documentation <https://wcrp-cmip.github.io/Essential-Model-Documentation/docs/grid_viewer/horizontal/>`_: the spacing, the first cell centres (EMD's ``westernmost_longitude``/``southernmost_latitude``) and the cell count -- e.g. ``g225``: 1.25 x 1 degree, 288 x 180 cells, first cell centre at 0.625E, 89.5S. Regular lat-lon grids are checked fully, regular gaussian grids on all but their (uneven) latitude spacing; other grid types (tripolar, cubed-sphere, ...) are not checked. The EMD entry is read from the copy ``fremor init --mip_era cmip7 --tables_dir ...`` saves, else downloaded; failing both, only the spacing given in the CV's description of the label is checked. Native grids without 1-D latitude/longitude are reported as unknown. Normal matching entries are omitted from the text output
    - ``--check-exp-config`` — Check the yaml's ``exp_json`` experiment configuration against the controlled vocabulary CMOR will load: the CV and auxiliary tables it names exist where CMOR looks for them, ``mip_era`` matches the yaml, CV-required attributes are set and non-blank, values are in their CV collections (``activity_id``, ``experiment_id``, ``source_id``, ``grid_label``, ``nominal_resolution``, ...), ``activity_id``/``parent_experiment_id``/``sub_experiment_id``/``institution_id`` agree with the CV's experiment and source entries, the ``license`` text matches the CV's pattern (CMIP6/CMIP6Plus) or template (CMIP7), the ``calendar`` is a CF calendar (``julian`` is flagged for CMIP6Plus/CMIP7, which esgf-qa rejects), and ``_further_info_url_tmpl`` is set when the CV requires ``further_info_url``. Reported first in the text output, and under the ``_exp_config`` key in the JSON report
    - ``--check-outputs`` — For each one-to-one mapping, report whether matching CMOR output files exist under the configured ``outdir`` and whether output-date ranges have gaps
+   - ``--check-attrs`` — Compare a representative input header's ``units`` and ``cell_methods`` with the table, retaining raw values in JSON. If the temporal methods match after removing only a leading unqualified ``area:`` or ``area: mean`` from a candidate table entry, report ``cell_methods=incomplete`` (yellow), not ``ok``: FRE time-only metadata does not establish the spatial operation. Conflicting methods and mask qualifiers remain mismatches (red). Incidental whitespace around colons is ignored. Units remain a literal, whitespace-normalized comparison: ``0-1`` versus ``1`` stays a mismatch with advice to confirm fractional values and correct the units; no conversion, mapping change, or metadata rewrite is inferred
    - ``--dmls_bin TEXT`` — Path to the ``dmls`` executable used by ``--check-inputs``; defaults to searching ``PATH``
    - ``--json`` — Print the report as JSON instead of a text summary
    - For CMIP7, the input/dims/outputs/attrs/range file checks also run on each source of a ``MULTI-BRAND`` variable, reported under its branded name (e.g. ``ta_tavg-p39-hy-air``) and checked against that brand's MIP-table entry alone
@@ -198,6 +202,22 @@ workflows are supported. Available subcommands:
    - ``fremor check -y cmor.yaml --show-mapped``
    - ``fremor check -y cmor.yaml Amon --check-inputs --check-dims``
    - ``fremor check -y cmor.yaml --check-exp-config``
+
+Pressure-level findings
+~~~~~~~~~~~~~~~~~~~~~~~
+
+``vertical_dim_mismatch`` is not permission to rename a model/reference
+coordinate to ``plevNN``. Supply data on the table's requested pressure levels,
+using an explicitly validated vertical interpolation where necessary.
+For example, CMIP7 ``bry``, ``cly``, ``ho2``, and ``noy`` currently have only
+``tavg-p39-hy-air`` targets: 39 requested pressure levels and zonal means.
+The piControl ``tracer_level`` files instead have 49 reference ``pfull`` levels
+and longitude. They cannot be used as-is; scientifically valid pressure-level
+preparation and zonal averaging are needed, not an automatic model-level remap.
+Reference ``pfull`` values alone do not establish the actual model pressures.
+Name matching by ``fremor config`` produces candidate mappings, not these
+transformations. The checks remain mismatches; fremor does not perform vertical
+interpolation automatically.
 
 ``map``
 -------

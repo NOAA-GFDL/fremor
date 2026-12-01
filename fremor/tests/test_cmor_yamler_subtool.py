@@ -236,14 +236,19 @@ def test_yamlfile_does_not_exist():
 
 def test_cmor_yaml_subtool_dry_run_false(yamler_env):  # pylint: disable=redefined-outer-name
     """Full end-to-end run should produce at least one CMORized file."""
+    yamlfile = Path(yamler_env['yamlfile'])
+    document = yaml.safe_load(yamlfile.read_text(encoding='utf-8'))
+    document['cmor']['directories']['table_dir'] = f'{ROOTDIR}/cmip6-cmor-tables/Tables'
+    yamlfile.write_text(yaml.safe_dump(document, sort_keys=False), encoding='utf-8')
     cmor_yaml_subtool(
-        yamlfile=yamler_env['yamlfile'],
+        yamlfile=str(yamlfile),
         dry_run_mode=False,
         run_one_mode=True,
     )
 
-    output_nc_files = list(Path(yamler_env['outdir']).rglob('*.nc'))
-    assert output_nc_files, 'cmor_yaml_subtool with dry_run=False produced no output'
+    output_nc_files = [path for path in Path(yamler_env['outdir']).rglob('sos_Omon_*.nc')
+                       if 'CMOR_tmp' not in path.parts]
+    assert len(output_nc_files) == 1, 'cmor_yaml_subtool with dry_run=False produced no final CMOR output'
 
 
 def test_cmor_yaml_uses_component_frequency_when_table_frequency_is_mixed(yamler_env, tmp_path):

@@ -63,7 +63,7 @@ import os
 from pathlib import Path
 import re
 import shutil
-import subprocess
+import tempfile
 from typing import Optional, List, Tuple, Union
 
 import numpy as np
@@ -180,8 +180,12 @@ def from_ds_get_this( from_ds: Dataset,
     :return: A copy of the requested variable's data, or None if not found.
     :rtype: np.ndarray or None
 
-    .. note:: Logs a warning if the variable is not found.
+    .. note:: Missing optional lat/lon coordinates and bounds are logged at INFO.
+        Other retrieval failures are logged at ERROR with a traceback.
     """
+    if var_name in ('lat', 'lon', 'lat_bnds', 'lon_bnds') and var_name not in from_ds.variables:
+        fre_logger.info('%s not found; returning None', var_name)
+        return None
     try:
         return from_ds[var_name][:].copy()
     except (IndexError, KeyError, OSError, RuntimeError, TypeError):
@@ -189,76 +193,58 @@ def from_ds_get_this( from_ds: Dataset,
         return None
 
 
-def find_gold_ocean_statics_file(put_copy_here: Optional[str] = None) -> Optional[str]:
+def find_gold_ocean_statics_file(put_copy_here: Optional[str] = None,
+                                gold_file: Optional[str] = None) -> Optional[str]:
     """
-    Locate (and if necessary copy) the gold-standard OM5_025 ocean_static.nc file
-    from the GFDL archive into a user-writable directory.
+    Stage the selected tripolar ocean statics file in a user-writable directory.
 
     :param put_copy_here: Directory root under which a mirror of the archive
-        sub-path will be created and the file copied into.
+        sub-path will be created and the file copied into. Custom sources are mirrored
+        by absolute path beneath ``custom/`` to distinguish files with identical names.
     :type put_copy_here: str or None
-    :return: Absolute path to the local working copy of ocean_static.nc,
-        or None if the file could not be obtained.
+    :param gold_file: Selected statics file; defaults to the archived OM5_025 file.
+        An unavailable explicit source raises instead of allowing a different grid as fallback.
+    :type gold_file: str or None
+    :return: Absolute path to the staged file, or None when the default source is absent
+        or no staging directory was supplied.
     :rtype: str or None
 
-    .. note:: The archive path is hard-coded to the OM5_025 dataset on GFDL systems.
+    :raises OSError: If an explicit source is unavailable or staging fails.
     """
-    archive_gold_file = (
-        f'{ARCHIVE_GOLD_DATA_DIR}/{CMIP7_GOLD_OCEAN_FILE_STUB}'
-    )
-    fre_logger.debug('ARCHIVE_GOLD_DATA_DIR=%s', ARCHIVE_GOLD_DATA_DIR)
-    fre_logger.debug('archive_gold_file=%s', archive_gold_file)
-
-    if not Path(archive_gold_file).exists():
-        fre_logger.error('ERROR gold archive file does not exist: %s', archive_gold_file)
-        fre_logger.error('ERROR this file should probably exist.')
-        fre_logger.warning('WARNING i will fallback to using buggy ocean_statics'
-                           ' files in pp directories out of desperation')
+    source = Path(gold_file if gold_file is not None else
+                  f'{ARCHIVE_GOLD_DATA_DIR}/{CMIP7_GOLD_OCEAN_FILE_STUB}').expanduser().resolve()
+    if not source.is_file():
+        if gold_file is not None:
+            raise FileNotFoundError(f'selected tripolar ocean statics file is not a file: {source}')
+        fre_logger.warning('gold archive file does not exist: %s; trying FRE-bronx statics', source)
         return None
-
 
     if put_copy_here is None:
         fre_logger.warning('put_copy_here is None, cannot stage gold ocean statics file')
         return None
 
-    # mirror the archive sub-path under put_copy_here
-    # e.g.  /archive/gold/datasets/OM5_025/…  ->  datasets/OM5_025/…
-    #try:
-    new_dir_tree = CMIP7_GOLD_OCEAN_FILE_STUB # '/'.join(archive_gold_file.split('/')[3:])
-    fre_logger.debug('new_dir_tree=%s', new_dir_tree)
-    #except Exception:
-    #    fre_logger.error('could not derive sub-path from archive_gold_file')
-    #    return None
-
-    working_copy_dir = f'{put_copy_here}/{Path(new_dir_tree).parent}'
-    Path(working_copy_dir).mkdir(parents=True, exist_ok=True)
-    working_copy = f'{working_copy_dir}/{Path(archive_gold_file).name}'
-
-    # guard: if a stale directory exists where the file should be (from a prior buggy mkdir),
-    # remove it so the copy can succeed
-    if Path(working_copy).exists():
-        if Path(working_copy).is_dir():
-            fre_logger.warning('prior buggy mkdir suspected- removing directory instead of the expected file')
-            shutil.rmtree(working_copy)
-            fre_logger.warning('dir removed, moving on')
-        else:
+    subpath = Path(CMIP7_GOLD_OCEAN_FILE_STUB) if gold_file is None else \
+        Path('custom') / source.relative_to(source.anchor)
+    working_copy = Path(put_copy_here).expanduser().resolve() / subpath
+    if working_copy.is_dir():
+        raise IsADirectoryError(f'ocean statics staging destination is a directory: {working_copy}')
+    if working_copy.is_file():
+        source_stat, copy_stat = source.stat(), working_copy.stat()
+        if (source_stat.st_size, source_stat.st_mtime_ns) == (copy_stat.st_size, copy_stat.st_mtime_ns):
             fre_logger.warning('a previous copy of the ocean statics file exists, not re-copying!')
-            return working_copy
+            return str(working_copy)
 
-    if not Path(working_copy).is_file():
-        fre_logger.info('copying archived golden statics file to\n  %s', working_copy)
-        try:
-            subprocess.run(['cp', archive_gold_file, working_copy], shell=False, check=True)
-        except subprocess.CalledProcessError as exc:
-            fre_logger.warning('cp of gold statics file failed: %s', exc)
-            return None
-
-    if Path(working_copy).is_file():
-        fre_logger.info('gold ocean statics file available at %s', working_copy)
-        return working_copy
-
-    fre_logger.warning('gold ocean statics file not available after copy attempt')
-    return None
+    working_copy.parent.mkdir(parents=True, exist_ok=True)
+    fre_logger.info('staging tripolar ocean statics from %s to %s', source, working_copy)
+    # Publish only a complete copy so a failed transfer cannot become a reusable cache entry.
+    with tempfile.NamedTemporaryFile(dir=working_copy.parent, delete=False) as handle:
+        temporary_copy = Path(handle.name)
+    try:
+        shutil.copy2(source, temporary_copy)
+        temporary_copy.replace(working_copy)
+    finally:
+        temporary_copy.unlink(missing_ok=True)
+    return str(working_copy)
 
 # note, the awkward spacing of the docstring below is for the way sphinx renders reStructuredText, do not change!
 def find_statics_file( bronx_file_path: str) -> Optional[str]:
@@ -618,7 +604,7 @@ def get_iso_datetime_ranges( var_filenames: List[str],
 
 def check_dataset_for_ocean_grid( ds: Dataset) -> bool:
     """
-    Check if a netCDF4.Dataset uses an ocean grid (i.e., contains 'xh' or 'yh' variables).
+    Check if a netCDF4.Dataset uses a native ocean grid (xh/xq and/or yh/yq).
 
     :param ds: Dataset to be checked.
     :type ds: netCDF4.Dataset
@@ -627,12 +613,11 @@ def check_dataset_for_ocean_grid( ds: Dataset) -> bool:
 
     .. note:: Logs a warning if an ocean grid is detected.
     """
-    ds_var_keys = list(ds.variables.keys())
-    uses_ocean_grid = any(['xh' in ds_var_keys, 'yh' in ds_var_keys])
+    uses_ocean_grid = any(name in ds.variables for name in ('xh', 'xq', 'yh', 'yq'))
     if uses_ocean_grid:
         fre_logger.warning(
             '\n----------------------------------------------------------------------------------\n'
-            ' \'xh\' found in var_list: ocean grid req\'d\n'
+            ' native ocean coordinates found: ocean grid req\'d\n'
             '     sometimes i don\'t cmorize right! check me!\n'
             '----------------------------------------------------------------------------------\n'
         )

@@ -138,8 +138,8 @@ def test_find_gold_ocean_statics_file_copies_and_reuses_archive_file(tmp_path, m
     assert 'a previous copy of the ocean statics file exists' in caplog.text
 
 
-def test_find_gold_ocean_statics_file_replaces_stale_directory(tmp_path, monkeypatch, caplog):
-    """a directory left at the destination path is removed before copying the file"""
+def test_find_gold_ocean_statics_file_preserves_destination_directory(tmp_path, monkeypatch):
+    """a directory at the destination must not be deleted to make room for a file"""
     archive_root = tmp_path / 'archive'
     archive_file = archive_root / _GOLD_OCEAN_FILE_STUB
     archive_file.parent.mkdir(parents=True)
@@ -150,26 +150,67 @@ def test_find_gold_ocean_statics_file_replaces_stale_directory(tmp_path, monkeyp
     destination.mkdir(parents=True)
     (destination / 'stale').touch()
 
-    with caplog.at_level('WARNING', logger='fremor.cmor_helpers'):
-        copied_file = find_gold_ocean_statics_file(put_copy_here=str(staging_dir))
+    with pytest.raises(IsADirectoryError, match='staging destination is a directory'):
+        find_gold_ocean_statics_file(put_copy_here=str(staging_dir))
 
-    assert copied_file == str(destination)
-    assert destination.is_file()
-    assert destination.read_bytes() == b'gold ocean statics'
-    assert 'prior buggy mkdir suspected' in caplog.text
+    assert (destination / 'stale').is_file()
 
 
-def test_find_gold_ocean_statics_file_reports_copy_failure(tmp_path, monkeypatch, caplog):
-    """a directory at the archive-file path makes cp fail and returns None"""
+@pytest.mark.parametrize('has_previous_copy', [False, True])
+def test_find_gold_ocean_statics_file_reports_copy_failure(tmp_path, monkeypatch, has_previous_copy):
+    """a failed transfer propagates and leaves no partial file for a later run to reuse"""
     archive_root = tmp_path / 'archive'
-    (archive_root / _GOLD_OCEAN_FILE_STUB).mkdir(parents=True)
+    archive_file = archive_root / _GOLD_OCEAN_FILE_STUB
+    archive_file.parent.mkdir(parents=True)
+    archive_file.write_bytes(b'gold ocean statics')
     _patch_gold_archive(monkeypatch, archive_root)
+    staging_dir = tmp_path / 'staging'
+    destination = staging_dir / _GOLD_OCEAN_FILE_STUB
+    if has_previous_copy:
+        find_gold_ocean_statics_file(put_copy_here=str(staging_dir))
+        archive_file.write_bytes(b'changed source must refresh the cache')
 
-    with caplog.at_level('WARNING', logger='fremor.cmor_helpers'):
-        result = find_gold_ocean_statics_file(put_copy_here=str(tmp_path / 'staging'))
+    def fail_copy(_source, destination):
+        Path(destination).write_bytes(b'partial')
+        raise PermissionError('copy failed')
 
-    assert result is None
-    assert 'cp of gold statics file failed' in caplog.text
+    monkeypatch.setattr(cmor_helpers.shutil, 'copy2', fail_copy)
+    with pytest.raises(PermissionError, match='copy failed'):
+        find_gold_ocean_statics_file(put_copy_here=str(staging_dir))
+
+    cached_files = [path for path in staging_dir.rglob('*') if path.is_file()]
+    assert cached_files == ([destination] if has_previous_copy else [])
+    if has_previous_copy:
+        assert destination.read_bytes() == b'gold ocean statics'
+
+
+def test_selected_ocean_statics_cache_tracks_source(tmp_path):
+    """same-name sources get distinct cached copies; changed sources refresh their own copy"""
+    sources = [tmp_path / name / 'ocean_static.nc' for name in ('grid_a', 'grid_b')]
+    cached = []
+    for index, source in enumerate(sources):
+        source.parent.mkdir()
+        source.write_bytes(f'grid {index}'.encode())
+        cached.append(Path(find_gold_ocean_statics_file(
+            put_copy_here=str(tmp_path / 'scratch'), gold_file=str(source))))
+        assert cached[-1].read_bytes() == source.read_bytes()
+    assert cached[0] != cached[1]
+
+    sources[0].write_bytes(b'updated grid 0')
+    assert find_gold_ocean_statics_file(
+        put_copy_here=str(tmp_path / 'scratch'), gold_file=str(sources[0])) == str(cached[0])
+    assert cached[0].read_bytes() == b'updated grid 0'
+    assert cached[1].read_bytes() == b'grid 1'
+
+
+@pytest.mark.parametrize('is_directory', [False, True])
+def test_selected_ocean_statics_must_be_a_file(tmp_path, is_directory):
+    """an explicit missing or directory-valued source must fail rather than select another grid"""
+    source = tmp_path / 'selected.nc'
+    if is_directory:
+        source.mkdir()
+    with pytest.raises(FileNotFoundError, match='selected tripolar ocean statics file is not a file'):
+        find_gold_ocean_statics_file(put_copy_here=str(tmp_path / 'scratch'), gold_file=str(source))
 
 
 # ---- get_iso_datetime_ranges with stop_yr ----
@@ -586,6 +627,30 @@ def test_get_vertical_dimension_landuse():
     ds = _make_mock_dataset({'landuse': None, 'time': {'axis': 'T'}})
     assert get_vertical_dimension(ds, 'var') == 'landuse'
 # ---- from_ds_get_this dtype tests ----
+
+@pytest.mark.parametrize('var_name', ['lat', 'lon', 'lat_bnds', 'lon_bnds'])
+def test_from_ds_get_this_missing_optional_coordinate(tmp_path, caplog, var_name):
+    """Expected missing coordinates keep their message without an ERROR or traceback."""
+    with netCDF4.Dataset(tmp_path / 'input.nc', 'w') as ds:
+        with caplog.at_level('INFO', logger='fremor.cmor_helpers'):
+            assert from_ds_get_this(ds, var_name) is None
+    assert f'{var_name} not found' in caplog.text
+    assert len(caplog.records) == 1
+    assert caplog.records[0].levelname == 'INFO'
+    assert caplog.records[0].exc_info is None
+
+
+@pytest.mark.parametrize('var_name', ['lat', 'sos'])
+def test_from_ds_get_this_read_failure_still_logs_error(caplog, var_name):
+    """Read failures remain errors even when the variable is an optional coordinate."""
+    ds = MagicMock()
+    ds.variables = {var_name: MagicMock()}
+    ds.__getitem__.side_effect = OSError('cannot read variable')
+    assert from_ds_get_this(ds, var_name) is None
+    assert caplog.records[0].levelname == 'ERROR'
+    assert caplog.records[0].exc_info is not None
+    assert 'cannot read variable' in caplog.text
+
 
 @pytest.mark.parametrize('nc_dtype,np_dtype', [
     ('f4', np.float32),
