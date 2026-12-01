@@ -783,12 +783,14 @@ def test_find_ps_companion_warns_and_uses_first_duplicate_source(tmp_path, caplo
     ('time: maximum', 'tmax-2d'),
     ('time: minimum', 'tmin-2d'),
     ('time: point', 'tpt-2d'),
+    ('area: mean time:\tpoint', 'tpt-2d'),
 ])
 def test_filter_brands_cell_method_temporal_prefixes(cell_methods, expected):
     ''' maximum, minimum, and point cell methods select the matching CMIP7 temporal brand '''
     brands = ['tmax-2d', 'tmin-2d', 'tpt-2d']
     mip = _make_mip_var_cfgs({
-        f'tas_{brand}': 'longitude latitude time' for brand in brands
+        f'tas_{brand}': f'longitude latitude {"time1" if brand.startswith("tpt") else "time"}'
+        for brand in brands
     })
 
     assert filter_brands(

@@ -491,3 +491,73 @@ def test_fre_cmor_run_subtool_cmip7_scalar_wavelength_dimension(tmp_path):
         assert ds_out.variables['wavelength'].ndim == 0
         assert np.isclose(ds_out.variables['wavelength'].getValue(), 550.0)
         assert ds_out.variables['od550dust'].coordinates == 'wavelength'
+
+
+@pytest.mark.parametrize('cell_methods,has_bounds', [
+    ('time: point', False),
+    ('area: mean time:   point', True),
+])
+def test_fre_cmor_run_subtool_cmip7_time_point(tmp_path, cell_methods, has_bounds):
+    """Instantaneous near-surface winds retain their timestamps, not time bounds."""
+    indir = tmp_path / 'indir'
+    indir.mkdir()
+    input_file = indir / 'atmos.1929010100-1929010118.v_ref.nc'
+    times = np.arange(4) / 4
+    values = np.arange(16, dtype=np.float32).reshape(4, 2, 2)
+    with netCDF4.Dataset(input_file, 'w') as ds:
+        ds.createDimension('time', None)
+        ds.createDimension('bnds', 2)
+        for name, axis, units, coords, bounds in [
+            ('lat', 'Y', 'degrees_N', [-45, 45], [[-90, 0], [0, 90]]),
+            ('lon', 'X', 'degrees_E', [90, 270], [[0, 180], [180, 360]]),
+        ]:
+            ds.createDimension(name, 2)
+            coord = ds.createVariable(name, 'f8', (name,))
+            coord.axis = axis
+            coord.units = units
+            coord.bounds = f'{name}_bnds'
+            coord[:] = coords
+            ds.createVariable(f'{name}_bnds', 'f8', (name, 'bnds'))[:] = bounds
+        time = ds.createVariable('time', 'f8', ('time',))
+        time.units = 'days since 1929-01-01 00:00:00'
+        time.calendar = 'julian'
+        time.axis = 'T'
+        time[:] = times
+        if has_bounds:
+            time.bounds = 'time_bnds'
+            ds.createVariable('time_bnds', 'f8', ('time', 'bnds'))[:] = np.column_stack(
+                (times - 0.125, times + 0.125))
+        wind = ds.createVariable('v_ref', 'f4', ('time', 'lat', 'lon'), fill_value=1.e20)
+        wind.units = 'm/s'
+        wind.long_name = 'meridional wind component at 10 m'
+        wind.cell_methods = cell_methods
+        wind.missing_value = np.float32(1.e20)
+        wind[:] = values
+
+    varlist = tmp_path / 'varlist.json'
+    varlist.write_text(json.dumps({'v_ref': 'vas'}), encoding='utf-8')
+    outdir = tmp_path / 'outdir'
+    assert cmor_run_subtool(
+        indir=str(indir), json_var_list=str(varlist),
+        json_table_config=f'{CMIP7_TABLE_REPO_PATH}/tables/CMIP7_atmos.json',
+        json_exp_config=CMIP7_EXP_CONFIG, outdir=str(outdir),
+        run_one_mode=True, opt_var_name='v_ref', grid=GRID,
+        grid_label=GRID_LABEL, nom_res=NOM_RES, calendar_type=CALENDAR_TYPE,
+        freq='6hr',
+    ) == 0
+    outputs = list(outdir.rglob('vas_*.nc'))
+    assert len(outputs) == 1
+    assert 'vas_tpt-h10m-hxy-u_' in outputs[0].name
+    with netCDF4.Dataset(outputs[0]) as ds_out:
+        assert np.array_equal(ds_out.variables['vas'][:], values)
+        assert ds_out.variables['height'].getValue() == 10.0
+        time_out = ds_out.variables['time']
+        assert 'bounds' not in time_out.ncattrs()
+        assert 'time_bnds' not in ds_out.variables
+        assert np.array_equal(
+            netCDF4.date2num(netCDF4.num2date(time_out[:], time_out.units,
+                                             time_out.calendar),
+                             'days since 1929-01-01 00:00:00', calendar='julian'),
+            times,
+        )
+        assert 'time: point' in ds_out.variables['vas'].cell_methods

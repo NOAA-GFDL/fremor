@@ -47,7 +47,7 @@ import netCDF4 as nc
 from .cmor_helpers import ( from_ds_get_this, create_lev_bnds,
                             get_iso_datetime_ranges, check_dataset_for_ocean_grid, get_vertical_dimension,
                             create_tmp_dir, get_json_file_data, exp_config_overrides, warn_overridden_exp_config,
-                            normalize_calendar, get_time_calendar_ds,
+                            normalize_calendar, get_time_calendar_ds, is_time_point,
                             calendars_are_equivalent,
                             resolve_mip_era_table_resource, find_ps_companion, table_declares_ps,
                             resolve_cmip7_brand, resolve_input_file_brand, scalar_z_coords,
@@ -356,6 +356,8 @@ def rewrite_netcdf_file_var( mip_var_cfgs: dict = None,
 
     # time-invariant data (e.g. from a FRE static file) gets no time axis at all
     has_time = _has_time_dim(ds, local_var)
+    time_axis_name = 'time1' if is_time_point(
+        getattr(ds.variables[local_var], 'cell_methods', '')) else 'time'
     time_coords, time_coord_units, time_bnds = None, None, None
     if not has_time:
         fre_logger.info('%s has no time dimension, CMORizing it as a time-invariant field', local_var)
@@ -382,9 +384,9 @@ def rewrite_netcdf_file_var( mip_var_cfgs: dict = None,
                 raise ValueError(f'data calendar type {norm_time} '
                                  f'does not match input config calendar type: {norm_cfg}')
 
-        # read in time_bnds, if present
-        fre_logger.info('attempting to read coordinate BNDS, time_bnds')
-        time_bnds = from_ds_get_this(from_ds=ds, var_name='time_bnds')
+        if time_axis_name == 'time':
+            fre_logger.info('attempting to read coordinate BNDS, time_bnds')
+            time_bnds = from_ds_get_this(from_ds=ds, var_name='time_bnds')
 
     # determine the vertical dimension by looping over netcdf variables
     vert_dim = get_vertical_dimension(ds, local_var)  # returns int(0) if not present
@@ -534,16 +536,17 @@ def rewrite_netcdf_file_var( mip_var_cfgs: dict = None,
     if has_time:
         fre_logger.info('assigning cmor_time')
         try:
-            fre_logger.info('assigning cmor_time using time_bnds...')
+            fre_logger.info('assigning cmor_time with axis %s and time_bnds=%s',
+                            time_axis_name, time_bnds is not None)
             ntimes_passed=len(time_coords)
             fre_logger.debug('Executing: \n'
-                'cmor.axis(\'time\', \n'
+                'cmor.axis(%r, \n'
                 '    coord_vals = %s, \n'
                 '    length = %s, \n'
                 '    cell_bounds = %s, units = %s)',
-                time_coords, ntimes_passed, time_bnds, time_coord_units
+                time_axis_name, time_coords, ntimes_passed, time_bnds, time_coord_units
             )
-            cmor_time = cmor.axis('time',
+            cmor_time = cmor.axis(time_axis_name,
                                   units=time_coord_units,
                                   length=ntimes_passed,
                                   coord_vals=time_coords,
@@ -554,13 +557,13 @@ def rewrite_netcdf_file_var( mip_var_cfgs: dict = None,
             fre_logger.info('assigning cmor_time WITHOUT time_bnds...')
             ntimes_passed=len(time_coords)
             fre_logger.debug('Executing: \n'
-                'cmor_time = cmor.axis(\'time\', \n'
+                'cmor_time = cmor.axis(%r, \n'
                 '    coord_vals = %s, \n'
                 '    length = %s, \n'
                 '    cell_bounds = None, units = %s)',
-                time_coords, ntimes_passed, time_coord_units
+                time_axis_name, time_coords, ntimes_passed, time_coord_units
             )
-            cmor_time = cmor.axis('time',
+            cmor_time = cmor.axis(time_axis_name,
                                   units=time_coord_units,
                                   length=ntimes_passed,
                                   coord_vals=time_coords,

@@ -1024,6 +1024,11 @@ def get_bronx_freq_from_mip_table(json_table_config: str) -> str:
     return bronx_freq
 
 
+def is_time_point(cell_methods: str) -> bool:
+    """Recognize instantaneous data despite whitespace variations in CF cell methods."""
+    return re.search(r'\btime\s*:\s*point\b', cell_methods, re.IGNORECASE) is not None
+
+
 def _brand_time_mismatch_reason(mip_dims: Union[list, str], has_time_dim: bool,
                                 has_time_bnds: bool) -> Optional[str]:
     """Return why a brand's MIP time dimensions conflict with the input."""
@@ -1072,6 +1077,7 @@ def _brand_cell_method_mismatch_reason(brand: str,
                                        has_time_dim: bool = True,
                                        check_mask: bool = True) -> Optional[str]:
     """Return why a brand's temporal prefix or masking suffix conflicts with cell methods."""
+    normalized_methods = re.sub(r'\s*:\s*', ': ', re.sub(r'\s+', ' ', cell_methods)).lower()
     method_prefixes = (
         ('time: mean', 'tavg'),
         ('time: maximum', 'tmax'),
@@ -1081,7 +1087,7 @@ def _brand_cell_method_mismatch_reason(brand: str,
     if has_time_dim:
         brand_temporal = brand.split('-')[0]
         for cell_method, method_prefix in method_prefixes:
-            if cell_method in cell_methods:
+            if cell_method in normalized_methods:
                 if brand_temporal != method_prefix:
                     return (f'temporal prefix {brand_temporal} does not match '
                             f'cell_methods {cell_methods}')
@@ -1091,7 +1097,6 @@ def _brand_cell_method_mismatch_reason(brand: str,
         return None
 
     brand_mask = brand.rsplit('-', maxsplit=1)[-1]
-    normalized_methods = re.sub(r'\s+', ' ', cell_methods).lower()
     where_masks = set(re.findall(r'\bwhere\s+([a-z][a-z0-9_]*)\b', normalized_methods))
     lsi_mean = re.search(
         r'\barea:\s*mean\s*\(\s*over\s+land\s+and\s+sea\s+ice\s*\)',
@@ -1149,7 +1154,8 @@ def filter_brands( brands: list,
     :param mip_var_cfgs: The full MIP table config dict (must contain
         ``'variable_entry'``).
     :type mip_var_cfgs: dict
-    :param has_time_bnds: Whether the input dataset contains ``time_bnds``.
+    :param has_time_bnds: Whether the input dataset contains ``time_bnds``;
+        ignored for explicit ``time: point`` data.
     :type has_time_bnds: bool
     :param cell_methods: Input variable's cell methods attribute, if available.
     :type cell_methods: str or None
@@ -1164,6 +1170,8 @@ def filter_brands( brands: list,
     :return: The single brand string that survived disambiguation.
     :rtype: str
     """
+    if cell_methods is not None and is_time_point(cell_methods):
+        has_time_bnds = False
     filtered_brands = []
     mask_suffixes = set()
     for brand in brands:
@@ -1285,7 +1293,8 @@ def resolve_cmip7_brand(ds: Dataset, local_var: str, target_var: str,
     """
     Pick the CMIP7 brand of ``target_var`` that the input data matches: candidates are the
     table's ``<target_var>_<brand>`` entries with as many dimensions as the input (scalar Z
-    coordinates included), disambiguated by ``filter_brands`` when more than one remains.
+    coordinates included, omitted fixed heights supplied by CMOR), disambiguated by
+    ``filter_brands`` when more than one remains.
 
     :raises ValueError: If no brand's dimensions match the input data.
     :raises ValueError: If the input variable has no ``cell_methods`` attribute.
@@ -1300,9 +1309,16 @@ def resolve_cmip7_brand(ds: Dataset, local_var: str, target_var: str,
         )
 
     brands = []
-    for mip_var in mip_var_cfgs['variable_entry'].keys():
-        if all([ target_var == mip_var.split('_')[0],
-                 var_dim_with_scalars == len(mip_var_cfgs['variable_entry'][mip_var]['dimensions']) ]):
+    for mip_var, entry in mip_var_cfgs['variable_entry'].items():
+        if target_var != mip_var.split('_')[0]:
+            continue
+        mip_dims = entry['dimensions']
+        # CMOR supplies fixed-height scalar coordinates omitted by FRE files.
+        fixed_heights = sum(bool(re.fullmatch(r'height\d+m', dim)) for dim in mip_dims)
+        if fixed_heights and (scalar_z_coords(ds, local_var) or
+                              get_vertical_dimension(ds, local_var) != 0):
+            fixed_heights = 0
+        if var_dim_with_scalars == len(mip_dims) - fixed_heights:
             brands.append(mip_var.split('_')[1])
 
     if len(brands) == 0:
