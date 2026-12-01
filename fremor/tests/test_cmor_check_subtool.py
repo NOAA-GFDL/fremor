@@ -789,12 +789,17 @@ def test_cmor_check_subtool_dims_ok(temp_dir, capsys): # pylint: disable=redefin
     assert 'dims=ok' not in capsys.readouterr().out
 
 
-def test_cmor_check_subtool_dims_mismatch_plev_vs_alevel(temp_dir, capsys): # pylint: disable=redefined-outer-name
+@pytest.mark.parametrize('input_dim,mip_dim,expected_input', [
+    ('lev', 'plev19', 'alevel'),
+    ('pfull', 'plev39', 'pfull'),
+])
+def test_cmor_check_subtool_dims_mismatch_plev_vs_alevel(
+        temp_dir, capsys, input_dim, mip_dim, expected_input): # pylint: disable=redefined-outer-name
     ''' check_dims: table wants fixed pressure levels but input is only on native model levels '''
     temp_root = Path(temp_dir)
     tables_dir = temp_root / 'tables'
     tables_dir.mkdir()
-    _write_table_with_dims(tables_dir, 'Amon', {'ta': 'longitude latitude plev19 time'})
+    _write_table_with_dims(tables_dir, 'Amon', {'ta': f'longitude latitude {mip_dim} time'})
 
     varlist_dir = temp_root / 'varlists'
     varlist_dir.mkdir()
@@ -807,14 +812,32 @@ def test_cmor_check_subtool_dims_mismatch_plev_vs_alevel(temp_dir, capsys): # py
     ], table_dir=tables_dir, pp_dir=pp_dir)
 
     comp_dir = _input_dir(pp_dir, 'atmos')
-    _write_input_nc(comp_dir / 'atmos.197901-198312.ta.nc', 'ta', vertical_dim='lev')
+    _write_input_nc(comp_dir / 'atmos.197901-198312.ta.nc', 'ta', vertical_dim=input_dim)
 
     report = cmor_check_subtool(yamlfile=yamlfile, check_dims=True)
     dims = report['Amon']['files']['ta']['dims']
     assert dims['status'] == 'vertical_dim_mismatch'
-    assert dims['input_vertical_dim'] == 'alevel'
-    assert dims['mip_table_vertical_dims'] == ['plev19']
-    assert 'dims=vertical_dim_mismatch' in capsys.readouterr().out
+    assert dims['input_vertical_dim'] == expected_input
+    assert dims['mip_table_vertical_dims'] == [mip_dim]
+    assert 'explicitly validated vertical interpolation' in dims['reason']
+    output = capsys.readouterr().out
+    assert 'dims=vertical_dim_mismatch' in output
+    assert 'renaming the input coordinate is not a conversion' in output
+    assert all(color == 'red' for color, _ in check_module._dims_findings({'dims': dims}))
+
+
+@pytest.mark.parametrize('table_dims,expected', [
+    (['alevel'], 'ok'),
+    (['plev39', 'alevel'], 'ok'),
+    (['olevel'], 'vertical_dim_mismatch'),
+])
+def test_dims_pressure_guidance_only_for_pressure_targets(tmp_path, table_dims, expected):
+    ''' matching model-level brands and unrelated mismatches need no pressure conversion advice '''
+    path = tmp_path / 'atmos.197901-198312.ta.nc'
+    _write_input_nc(path, 'ta', vertical_dim='lev')
+    dims = check_module._vertical_dim_finding(table_dims, [path])
+    assert dims['status'] == expected
+    assert 'reason' not in dims
 
 
 def test_cmor_check_subtool_dims_missing_vertical(temp_dir): # pylint: disable=redefined-outer-name

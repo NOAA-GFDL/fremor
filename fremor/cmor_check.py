@@ -737,6 +737,11 @@ def _vertical_dim_finding(mip_vert_tokens: list, files: list,
         finding['status'] = 'ok'
     else:
         finding['status'] = 'vertical_dim_mismatch'
+        if all(token is not None and token.startswith('plev') for token in mip_vert_tokens):
+            finding['reason'] = (
+                'target requires data on its requested pressure levels; supply matching '
+                'pressure-level input or an explicitly validated vertical interpolation; '
+                'renaming the input coordinate is not a conversion')
 
     if input_vert in ('alevel', 'alevhalf') and \
             _ps_file_for(representative, ps_source, ps_fallback) is None:
@@ -1268,6 +1273,8 @@ def _dims_findings(var_entry: dict) -> list:
             (f"dims={dims['status']} (table wants {dims.get('mip_table_vertical_dims')}, "
              f"input has {dims.get('input_vertical_dim')})"),
         )
+        if dims.get('reason'):
+            findings.append((color, dims['reason']))
     if dims.get('missing_ps_file'):
         locations = []
         if dims.get('missing_mapped_ps_in'):

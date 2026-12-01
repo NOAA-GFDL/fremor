@@ -203,6 +203,22 @@ workflows are supported. Available subcommands:
    - ``fremor check -y cmor.yaml Amon --check-inputs --check-dims``
    - ``fremor check -y cmor.yaml --check-exp-config``
 
+Pressure-level findings
+~~~~~~~~~~~~~~~~~~~~~~
+
+``vertical_dim_mismatch`` is not permission to rename a model/reference
+coordinate to ``plevNN``. Supply data on the table's requested pressure levels,
+using an explicitly validated vertical interpolation where necessary.
+For example, CMIP7 ``bry``, ``cly``, ``ho2``, and ``noy`` currently have only
+``tavg-p39-hy-air`` targets: 39 requested pressure levels and zonal means.
+The piControl ``tracer_level`` files instead have 49 reference ``pfull`` levels
+and longitude. They cannot be used as-is; scientifically valid pressure-level
+preparation and zonal averaging are needed, not an automatic model-level remap.
+Reference ``pfull`` values alone do not establish the actual model pressures.
+Name matching by ``fremor config`` produces candidate mappings, not these
+transformations. The checks remain mismatches; fremor does not perform vertical
+interpolation automatically.
+
 ``map``
 -------
 
