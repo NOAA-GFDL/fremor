@@ -27,7 +27,7 @@ XH_SIZE = 5
 # helpers
 # ---------------------------------------------------------------------------
 
-def _bronx_paths(base: Path):
+def _bronx_paths(base: Path, component: str = 'ocean_monthly'):
     """
     Return ``(data_nc, statics_nc)`` Path objects for a minimal FRE-bronx-style
     layout rooted at *base*.  The directory tree is created but the files are not.
@@ -41,11 +41,11 @@ def _bronx_paths(base: Path):
                 └── ts/monthly/5yr/
                     └── ocean_monthly.000101-000102.sos.nc   <- data_nc
     """
-    pp_component = base / 'pp' / 'ocean_monthly'
+    pp_component = base / 'pp' / component
     ts_dir = pp_component / 'ts' / 'monthly' / '5yr'
     ts_dir.mkdir(parents=True, exist_ok=True)
-    data_nc = ts_dir / 'ocean_monthly.000101-000102.sos.nc'
-    statics_nc = pp_component / 'ocean_monthly.static.nc'
+    data_nc = ts_dir / f'{component}.000101-000102.sos.nc'
+    statics_nc = pp_component / f'{component}.static.nc'
     return data_nc, statics_nc
 
 
@@ -240,13 +240,15 @@ class TestLoadTripolarGrid:
     ('xq', 'yh', 'tauuo'),
     ('xh', 'yq', 'tauvo'),
     ('xq', 'yq', 'tauuo'),
-    ('xq', 'yh', 'uo'),
+    pytest.param('xq', 'yh', 'uo', id='3d-uo-35-levels'),
 ])
 def test_staggered_tripolar_run(tmp_path, monkeypatch, cmip7_exp_config,
                                x_name, y_name, var_name):
-    """CMOR preserves staggered data and selects its exact geographic coordinates."""
-    data_nc, statics_nc = _bronx_paths(tmp_path)
-    data_nc = data_nc.with_name(f'ocean_monthly.000101-000102.{var_name}.nc')
+    """Preserve native staggered data, including issue #220's 35-level uo example."""
+    component = 'ocean_monthly_z' if var_name == 'uo' else 'ocean_monthly'
+    data_nc, statics_nc = _bronx_paths(tmp_path, component)
+    date_range = '000101-000512' if var_name == 'uo' else '000101-000102'
+    data_nc = data_nc.with_name(f'{component}.{date_range}.{var_name}.nc')
     _make_mock_statics_nc(statics_nc)
     with netCDF4.Dataset(statics_nc) as statics, netCDF4.Dataset(data_nc, 'w') as ds:
         for name in (y_name, x_name):
@@ -265,29 +267,42 @@ def test_staggered_tripolar_run(tmp_path, monkeypatch, cmip7_exp_config,
                 coords = statics.variables[name][:]
                 ds.createDimension(name, len(coords))
                 ds.createVariable(name, 'f8', (name,))[:] = coords
-        ds.createDimension('time', 2)
+        ds.createDimension('time', None)
         ds.createDimension('nv', 2)
         time = ds.createVariable('time', 'f8', ('time',))
         time.units = 'days since 0001-01-01'
         time.calendar = 'noleap'
         time.axis = 'T'
-        time[:] = [15.5, 45.]
-        ds.createVariable('time_bnds', 'f8', ('time', 'nv'))[:] = [[0, 31], [31, 59]]
+        month_lengths = np.tile([31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31], 5) \
+            if var_name == 'uo' else [31, 28]
+        edges = np.concatenate(([0], np.cumsum(month_lengths)))
+        time_bounds = np.column_stack((edges[:-1], edges[1:]))
+        time_values = time_bounds.mean(axis=1)
+        time[:] = time_values
+        time.bounds = 'time_bnds'
+        ds.createVariable('time_bnds', 'f8', ('time', 'nv'))[:] = time_bounds
         dims = ('time', y_name, x_name)
         if var_name == 'uo':
-            ds.createDimension('z_l', 2)
+            ds.createDimension('z_l', 35)
             depth = ds.createVariable('z_l', 'f8', ('z_l',))
             depth.axis = 'Z'
-            depth.units = 'm'
+            depth.units = 'meters'
+            depth.long_name = 'Depth at cell center'
             depth.positive = 'down'
-            depth[:] = [5., 15.]
+            depth[:] = np.arange(35) * 10. + 5.
             dims = ('time', 'z_l', y_name, x_name)
         var = ds.createVariable(var_name, 'f4', dims, fill_value=1.e20)
         var.units = 'm s-1' if var_name == 'uo' else 'N m-2'
         var.cell_methods = ' '.join(
             f'{name}:{"point" if name.endswith("q") else "mean"}'
-            for name in (x_name, y_name)) + ' time: mean'
-        values = np.arange(var.size, dtype='f4').reshape(var.shape) / 100
+            for name in (x_name, y_name)) + \
+            (' z_l:mean' if var_name == 'uo' else '') + ' time: mean'
+        values = np.ma.array(np.arange(var.size, dtype='f4').reshape(var.shape) / 100_000)
+        if var_name == 'uo':
+            var.long_name = 'Sea Water X Velocity'
+            var.standard_name = 'sea_water_x_velocity'
+            var.missing_value = np.float32(1.e20)
+            values[:, 12, 1, 2] = np.ma.masked
         var[:] = values
 
         suffix = {('xq', 'yh'): '_u', ('xh', 'yq'): '_v', ('xq', 'yq'): '_c'}[
@@ -311,11 +326,31 @@ def test_staggered_tripolar_run(tmp_path, monkeypatch, cmip7_exp_config,
     outputs = list(outdir.rglob(f'{var_name}_*.nc'))
     assert len(outputs) == 1
     with netCDF4.Dataset(outputs[0]) as ds:
-        assert np.array_equal(ds.variables[var_name][:], values)
+        np.testing.assert_array_equal(np.ma.getmaskarray(ds.variables[var_name][:]),
+                                      np.ma.getmaskarray(values))
+        np.testing.assert_array_equal(np.ma.filled(ds.variables[var_name][:], 0),
+                                      values.filled(0))
         assert np.allclose(ds.variables['latitude'][:], expected_lat)
         assert np.allclose(ds.variables['longitude'][:], expected_lon)
         assert ds.variables['vertices_latitude'].shape == (*expected_lat.shape, 4)
         assert ds.variables['vertices_longitude'].shape == (*expected_lon.shape, 4)
+        time = ds.variables['time']
+        np.testing.assert_array_equal(
+            netCDF4.num2date(time[:], time.units, time.calendar),
+            netCDF4.num2date(time_values, 'days since 0001-01-01', 'noleap'))
+        np.testing.assert_array_equal(
+            netCDF4.num2date(ds.variables[time.bounds][:], time.units, time.calendar),
+            netCDF4.num2date(time_bounds, 'days since 0001-01-01', 'noleap'))
+        if var_name == 'uo':
+            assert ds.variables['uo'].shape == (60, 35, YH_SIZE, XH_SIZE)
+            depth = ds.variables[ds.variables['uo'].dimensions[1]]
+            assert depth.standard_name == 'depth'
+            assert depth.units == 'm'
+            assert depth.positive == 'down'
+            np.testing.assert_array_equal(depth[:], np.arange(35) * 10. + 5.)
+            np.testing.assert_array_equal(
+                ds.variables[depth.bounds][:],
+                np.column_stack((np.arange(35) * 10., np.arange(1, 36) * 10.)))
 
 
 @pytest.mark.parametrize('x_name,y_name,latitude,longitude', [
