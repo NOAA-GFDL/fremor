@@ -180,8 +180,12 @@ def from_ds_get_this( from_ds: Dataset,
     :return: A copy of the requested variable's data, or None if not found.
     :rtype: np.ndarray or None
 
-    .. note:: Logs a warning if the variable is not found.
+    .. note:: Missing optional lat/lon coordinates and bounds are logged at INFO.
+        Other retrieval failures are logged at ERROR with a traceback.
     """
+    if var_name in ('lat', 'lon', 'lat_bnds', 'lon_bnds') and var_name not in from_ds.variables:
+        fre_logger.info('%s not found; returning None', var_name)
+        return None
     try:
         return from_ds[var_name][:].copy()
     except (IndexError, KeyError, OSError, RuntimeError, TypeError):

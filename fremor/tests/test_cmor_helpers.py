@@ -587,6 +587,30 @@ def test_get_vertical_dimension_landuse():
     assert get_vertical_dimension(ds, 'var') == 'landuse'
 # ---- from_ds_get_this dtype tests ----
 
+@pytest.mark.parametrize('var_name', ['lat', 'lon', 'lat_bnds', 'lon_bnds'])
+def test_from_ds_get_this_missing_optional_coordinate(tmp_path, caplog, var_name):
+    """Expected missing coordinates keep their message without an ERROR or traceback."""
+    with netCDF4.Dataset(tmp_path / 'input.nc', 'w') as ds:
+        with caplog.at_level('INFO', logger='fremor.cmor_helpers'):
+            assert from_ds_get_this(ds, var_name) is None
+    assert f'{var_name} not found' in caplog.text
+    assert len(caplog.records) == 1
+    assert caplog.records[0].levelname == 'INFO'
+    assert caplog.records[0].exc_info is None
+
+
+@pytest.mark.parametrize('var_name', ['lat', 'sos'])
+def test_from_ds_get_this_read_failure_still_logs_error(caplog, var_name):
+    """Read failures remain errors even when the variable is an optional coordinate."""
+    ds = MagicMock()
+    ds.variables = {var_name: MagicMock()}
+    ds.__getitem__.side_effect = OSError('cannot read variable')
+    assert from_ds_get_this(ds, var_name) is None
+    assert caplog.records[0].levelname == 'ERROR'
+    assert caplog.records[0].exc_info is not None
+    assert 'cannot read variable' in caplog.text
+
+
 @pytest.mark.parametrize('nc_dtype,np_dtype', [
     ('f4', np.float32),
     ('f8', np.float64),
