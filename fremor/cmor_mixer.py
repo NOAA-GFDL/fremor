@@ -29,6 +29,7 @@ Functions
 """
 
 
+from contextlib import chdir
 import glob
 import json
 import logging
@@ -940,42 +941,32 @@ def cmorize_target_var_files(indir: str = None,
             shutil.copy(nc_ps_file, nc_ps_file_work)
 
         # now we have a file in our targets, point CMOR to the configs and the input file(s)
-        make_cmor_write_here = tmp_dir
         cmor_logfile = _cmor_logfile_for_attempt(nc_file_work)
-        gotta_go_back_here = os.getcwd()
-        try:
-            fre_logger.warning('changing directory to: \n%s', make_cmor_write_here)
-            os.chdir(make_cmor_write_here)
-        except Exception as exc: #uncovered
-            raise OSError(f'(cmorize_target_var_files) could not chdir to {make_cmor_write_here}') from exc
+        # CMOR resolves a relative experiment outpath against the working directory in every era.
+        fre_logger.debug('CMOR working directory: %s', tmp_dir)
+        with chdir(tmp_dir):
+            fre_logger.info('calling rewrite_netcdf_file_var')
+            try:
+                local_file_name = rewrite_netcdf_file_var(mip_var_cfgs,
+                                                          local_var,
+                                                          nc_file_work,
+                                                          target_var,
+                                                          json_exp_config,
+                                                          json_table_config,
+                                                          prev_path=nc_fls[i],
+                                                          ps_file=nc_ps_file_work,
+                                                          ps_var=ps_var,
+                                                          ps_searched=ps_searched,
+                                                          exp_overrides=exp_overrides,
+                                                          cmor_logfile=cmor_logfile )
+            except Exception as exc:
+                if Path(cmor_logfile).exists():
+                    fre_logger.info('CMOR logfile for this attempt: %s', cmor_logfile)
+                    _pprint_cmor_logfile(cmor_logfile, None)
+                raise RuntimeError(
+                    'problem with rewrite_netcdf_file_var. '
+                    f'exc={exc}') from exc
 
-        fre_logger.info('calling rewrite_netcdf_file_var')
-        try:
-            local_file_name = rewrite_netcdf_file_var(mip_var_cfgs,
-                                                      local_var,
-                                                      nc_file_work,
-                                                      target_var,
-                                                      json_exp_config,
-                                                      json_table_config,
-                                                      prev_path=nc_fls[i],
-                                                      ps_file=nc_ps_file_work,
-                                                      ps_var=ps_var,
-                                                      ps_searched=ps_searched,
-                                                      exp_overrides=exp_overrides,
-                                                      cmor_logfile=cmor_logfile )
-        except Exception as exc:
-            if Path(cmor_logfile).exists():
-                fre_logger.info('CMOR logfile for this attempt: %s', cmor_logfile)
-                _pprint_cmor_logfile(cmor_logfile, None)
-            raise RuntimeError(
-                'problem with rewrite_netcdf_file_var. '
-                f'exc={exc}\n'
-                'exiting and executing finally block.') from exc
-        finally:  # should always execute, errors or not!
-            fre_logger.warning('finally, changing directory to: \n%s', gotta_go_back_here)
-            os.chdir(gotta_go_back_here)
-
-        # the previous chdir by this point is undone
         fre_logger.info('local_file_name = %s', local_file_name)
         filename = local_file_name.replace('/CMOR_tmp/','/')
         fre_logger.info('filename = %s', filename)
