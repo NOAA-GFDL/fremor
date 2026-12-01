@@ -21,6 +21,7 @@ from pathlib import Path
 import pprint
 import logging
 import os
+import shlex
 from typing import Optional
 
 import yaml
@@ -210,6 +211,17 @@ def cmor_yaml_subtool( yamlfile: str = None,
     fre_logger.info('json_exp_config = %s', json_exp_config)
     check_path_existence(json_exp_config)
 
+    tripolar_ocean = cmor_yaml_dict.get('tripolar_ocean', {})
+    if not isinstance(tripolar_ocean, dict) or set(tripolar_ocean) - {'statics_file', 'staging_dir'}:
+        raise ValueError('tripolar_ocean must be a mapping with optional statics_file and staging_dir paths')
+    for key, value in tripolar_ocean.items():
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f'tripolar_ocean.{key} must be a non-empty path string')
+    ocean_statics_file = os.path.expandvars(tripolar_ocean['statics_file']) \
+        if 'statics_file' in tripolar_ocean else None
+    ocean_statics_dir = os.path.expandvars(tripolar_ocean['staging_dir']) \
+        if 'staging_dir' in tripolar_ocean else None
+
     # check start/stop years range to target desired input files
     if start is None:
         try:
@@ -370,6 +382,10 @@ def cmor_yaml_subtool( yamlfile: str = None,
                                       f'    --stop {stop} \\'+'\n' + \
                                       f'    --calendar {calendar_type} \\'+'\n' + \
                                       f'    --freq {component_freq} \\'+'\n' + \
+                                      (f'    --ocean-statics-file {shlex.quote(ocean_statics_file)} \\\n'
+                                       if ocean_statics_file is not None else '') + \
+                                      (f'    --ocean-statics-dir {shlex.quote(ocean_statics_dir)} \\\n'
+                                       if ocean_statics_dir is not None else '') + \
                                       f'    --opt_var_name {opt_var_name} \\' + \
                                        '\n' )
                 if (ps_source is not None and component != ps_component) or ps_fallback is not None:
@@ -395,6 +411,8 @@ def cmor_yaml_subtool( yamlfile: str = None,
                                       f'    ps_source = {ps_source} ,\n' + \
                                       f'    ps_fallback = {ps_fallback} ,\n' + \
                                       f'    skip_existing = {skip_existing} ,\n' + \
+                                      f'    ocean_statics_file = {ocean_statics_file!r} ,\n' + \
+                                      f'    ocean_statics_dir = {ocean_statics_dir!r} ,\n' + \
                                       f'    freq = {component_freq}' + \
                                        ')\n' )
             if dry_run_mode:
@@ -417,7 +435,9 @@ def cmor_yaml_subtool( yamlfile: str = None,
                     ps_source = ps_source ,
                     ps_fallback = ps_fallback ,
                     skip_existing = skip_existing ,
-                    freq = component_freq
+                    freq = component_freq,
+                    ocean_statics_file = ocean_statics_file,
+                    ocean_statics_dir = ocean_statics_dir
                 )
             except Exception as exc: #uncovered
                 fre_logger.warning(

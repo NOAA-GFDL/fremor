@@ -554,6 +554,42 @@ Prepare the CMOR YAML (``cmor_yamls/ocean_cmor.yaml``):
              data_series_type: "ts"
              chunk: "P1Y"
 
+Selecting Tripolar Ocean Statics
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+When native tripolar ocean data need geographic coordinates, ``fremor`` normally stages
+``/archive/gold/datasets/OM5_025/ocean_mosaic_v20250916_unpacked/ocean_static_no_basin.nc``
+under ``/net2/<user>`` and copies the statics into the CMOR working directory. If this
+default cannot be staged, it falls back to the component's FRE-bronx statics.
+
+Select a different file or scratch root with ``fremor run --ocean-statics-file /path/to/grid.nc
+--ocean-statics-dir /scratch/my-cache`` (alongside the usual run arguments), or add this
+optional block to the CMOR YAML:
+
+.. code-block:: yaml
+
+   cmor:
+     tripolar_ocean:
+       statics_file: /path/to/ocean_static.nc
+       staging_dir: /scratch/my-cache
+     # Other CMOR settings follow as usual.
+
+Either setting may be omitted independently. Paths may be relative to the invocation directory;
+YAML paths also expand environment variables, such as ``${TMPDIR}``. Choose writable scratch
+space with enough room for the statics. Copying an archive source can trigger a tape recall;
+a source already on disk works too.
+
+An explicitly selected file must exist and stage successfully: errors do not silently select
+a different grid. It must contain the tripolar coordinates required by the input, including
+the appropriate ``geolat``/``geolon`` and corner or staggered arrays. Cached custom files are
+separated by source path, reused when size and modification time match, and refreshed when
+either changes. Failed transfers leave no partial cache file, and a directory occupying a
+cache filename is reported rather than deleted.
+
+These settings only supply missing coordinates for tripolar ocean data, across the supported
+MIP eras. They do not select a grid label, regrid data, change grid-label validation, or add
+support for other alternate-style grids. Regular latitude/longitude data ignore them.
+
 Surface pressure for hybrid-sigma variables
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

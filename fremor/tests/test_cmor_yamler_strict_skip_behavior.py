@@ -5,6 +5,7 @@ tests specifically targeting fremor.cmor_yamler
 import logging
 
 import pytest
+import yaml
 
 from fremor import cmor_yamler
 from fremor.tests._cmor_test_helpers import write_minimal_cmip6_cmor_yaml
@@ -91,6 +92,46 @@ def mock_badyaml_environment(tmp_path):
         include_cmor=False,
     )
     return str(yaml_file)
+
+
+@pytest.mark.parametrize('dry_run', [False, True])
+def test_tripolar_ocean_settings(monkeypatch, mock_yaml_environment, caplog, tmp_path, dry_run): # pylint: disable=redefined-outer-name
+    """YAML settings reach the pipeline and the equivalent dry-run command."""
+    yaml_file = mock_yaml_environment
+    with open(yaml_file, encoding='utf-8') as handle:
+        config = yaml.safe_load(handle)
+    config['cmor']['tripolar_ocean'] = {
+        'statics_file': '$OCEAN_GRID_ROOT/chosen grid.nc',
+        'staging_dir': '$OCEAN_GRID_ROOT/scratch',
+    }
+    with open(yaml_file, 'w', encoding='utf-8') as handle:
+        yaml.safe_dump(config, handle)
+    monkeypatch.setenv('OCEAN_GRID_ROOT', str(tmp_path))
+    calls = []
+    monkeypatch.setattr(cmor_yamler, 'cmor_run_subtool', lambda **kwargs: calls.append(kwargs))
+    with caplog.at_level(logging.INFO, logger='fremor.cmor_yamler'):
+        cmor_yamler.cmor_yaml_subtool(yamlfile=yaml_file, dry_run_mode=dry_run)
+    if dry_run:
+        assert not calls
+    else:
+        assert calls[0]['ocean_statics_file'] == str(tmp_path / 'chosen grid.nc')
+        assert calls[0]['ocean_statics_dir'] == str(tmp_path / 'scratch')
+    assert f"--ocean-statics-file '{tmp_path}/chosen grid.nc'" in caplog.text
+    assert f'--ocean-statics-dir {tmp_path}/scratch' in caplog.text
+
+
+@pytest.mark.parametrize('settings', [None, [], {'unknown': 'grid.nc'}, {'statics_file': ''},
+                                      {'staging_dir': 12}])
+def test_reject_invalid_tripolar_ocean_settings(mock_yaml_environment, settings): # pylint: disable=redefined-outer-name
+    """bad tripolar settings are reported rather than silently ignored"""
+    yaml_file = mock_yaml_environment
+    with open(yaml_file, encoding='utf-8') as handle:
+        config = yaml.safe_load(handle)
+    config['cmor']['tripolar_ocean'] = settings
+    with open(yaml_file, 'w', encoding='utf-8') as handle:
+        yaml.safe_dump(config, handle)
+    with pytest.raises(ValueError, match='tripolar_ocean'):
+        cmor_yamler.cmor_yaml_subtool(yamlfile=yaml_file)
 
 def test_cmor_yaml_subtool_exception_no_cmor_key(mock_badyaml_environment): # pylint: disable=redefined-outer-name
     """

@@ -63,11 +63,14 @@ def test_cmor_output_paths_and_directory_restoration(tmp_path, monkeypatch, exp_
         nom_res=config['nominal_resolution'],
         calendar_type='julian',
         freq='monthly',
+        ocean_statics_file='unused-tripolar-statics.nc',
+        ocean_statics_dir='unused-tripolar-cache',
     )
 
     assert result == 0
     assert Path.cwd() == tmp_path
     assert exp_config.read_bytes() == original_config
+    assert not (tmp_path / 'unused-tripolar-cache').exists()
     assert len(temporary_outputs) == 1
     expected_root = Path(outpath) if Path(outpath).is_absolute() else outdir / outpath
     outputs = list(expected_root.rglob('tas_*.nc'))

@@ -9,7 +9,7 @@ import netCDF4
 import numpy as np
 import pytest
 
-from fremor import cmor_tripolar
+from fremor import cmor_helpers, cmor_tripolar
 from fremor import cmor_run_subtool
 from fremor.cmor_helpers import check_dataset_for_ocean_grid
 from fremor.cmor_tripolar import load_tripolar_grid
@@ -242,8 +242,9 @@ class TestLoadTripolarGrid:
     ('xq', 'yq', 'tauuo'),
     pytest.param('xq', 'yh', 'uo', id='3d-uo-35-levels'),
 ])
+@pytest.mark.parametrize('configured_statics', [False, True], ids=['legacy', 'selected'])
 def test_staggered_tripolar_run(tmp_path, monkeypatch, cmip7_exp_config,
-                               x_name, y_name, var_name):
+                               x_name, y_name, var_name, configured_statics):
     """Preserve native staggered data, including issue #220's 35-level uo example."""
     component = 'ocean_monthly_z' if var_name == 'uo' else 'ocean_monthly'
     data_nc, statics_nc = _bronx_paths(tmp_path, component)
@@ -312,17 +313,30 @@ def test_staggered_tripolar_run(tmp_path, monkeypatch, cmip7_exp_config,
         expected_lat = statics.variables['geolat' + suffix][y_slice, x_slice]
         expected_lon = statics.variables['geolon' + suffix][y_slice, x_slice] + 300
 
-    monkeypatch.setattr(cmor_tripolar, 'find_gold_ocean_statics_file', lambda **kw: None)
+    table_path = Path('fremor/tests/test_files/cmip7-cmor-tables/tables/CMIP7_ocean.json').resolve()
+    statics_options = {}
+    if configured_statics:
+        selected_dir = tmp_path / 'selected'
+        selected_dir.mkdir()
+        statics_nc = statics_nc.rename(selected_dir / 'chosen_grid.nc')
+        monkeypatch.chdir(tmp_path)
+        statics_options = {'ocean_statics_file': 'selected/chosen_grid.nc', 'ocean_statics_dir': 'cache'}
+    else:
+        monkeypatch.setattr(cmor_tripolar, 'find_gold_ocean_statics_file', lambda **kw: None)
     varlist = tmp_path / 'varlist.json'
     varlist.write_text(json.dumps({var_name: var_name}), encoding='utf-8')
     outdir = tmp_path / 'out'
     assert cmor_run_subtool(
         indir=str(data_nc.parent), json_var_list=str(varlist),
-        json_table_config='fremor/tests/test_files/cmip7-cmor-tables/tables/CMIP7_ocean.json',
+        json_table_config=str(table_path),
         json_exp_config=cmip7_exp_config, outdir=str(outdir),
         grid='native tripolar', grid_label='g010', nom_res='25 km',
-        calendar_type='noleap', freq='monthly',
+        calendar_type='noleap', freq='monthly', **statics_options,
     ) == 0
+    if configured_statics:
+        cached = list((tmp_path / 'cache').rglob('chosen_grid.nc'))
+        assert len(cached) == 1
+        assert cached[0].read_bytes() == statics_nc.read_bytes()
     outputs = list(outdir.rglob(f'{var_name}_*.nc'))
     assert len(outputs) == 1
     with netCDF4.Dataset(outputs[0]) as ds:
@@ -351,6 +365,29 @@ def test_staggered_tripolar_run(tmp_path, monkeypatch, cmip7_exp_config,
             np.testing.assert_array_equal(
                 ds.variables[depth.bounds][:],
                 np.column_stack((np.arange(35) * 10., np.arange(1, 36) * 10.)))
+
+
+@pytest.mark.parametrize('source_exists', [False, True], ids=['missing-source', 'copy-failure'])
+def test_selected_ocean_statics_failure_does_not_fall_back(tmp_path, monkeypatch, source_exists):
+    """explicit selection errors cannot silently switch the tripolar grid to Bronx statics"""
+    def fail_fallback(_path):
+        pytest.fail('must not fall back after an explicit statics selection fails')
+
+    monkeypatch.setattr(cmor_tripolar, 'find_statics_file', fail_fallback)
+    source = tmp_path / 'selected.nc'
+    if source_exists:
+        source.write_bytes(b'selected statics')
+
+        def fail_copy(_source, _destination):
+            raise PermissionError('selected statics could not be copied')
+
+        monkeypatch.setattr(cmor_helpers.shutil, 'copy2', fail_copy)
+    expected_error = PermissionError if source_exists else FileNotFoundError
+    with pytest.raises(expected_error, match='selected'):
+        load_tripolar_grid(
+            ds=None, netcdf_file=str(tmp_path / 'input.nc'), prev_path='unused',
+            ocean_statics_file=str(source),
+            ocean_statics_dir=str(tmp_path / 'scratch'))
 
 
 @pytest.mark.parametrize('x_name,y_name,latitude,longitude', [

@@ -60,6 +60,8 @@ workflows are supported. Available subcommands:
    - ``--start TEXT`` — Minimum year (``YYYY``)
    - ``--stop TEXT`` — Maximum year (``YYYY``)
    - ``--calendar TEXT`` — Calendar type
+   - ``--ocean-statics-file TEXT`` — Tripolar ocean statics source instead of the default archived gold file; not used for regular latitude/longitude data
+   - ``--ocean-statics-dir TEXT`` — Scratch root for cached tripolar ocean statics (default: ``/net2/<user>``)
 * Example: ``fremor run --run_one -g gr --nom_res "10000 km" -d input/ --varlist varlist.json -r CMIP6_Omon.json -p exp_config.json -o output/``
 
 ``yaml``
@@ -67,6 +69,7 @@ workflows are supported. Available subcommands:
 
 * Processes YAML configuration to CMORize multiple directories/tables
 * Expects a self-contained CMOR YAML file
+* Optional ``cmor.tripolar_ocean.statics_file`` and ``cmor.tripolar_ocean.staging_dir`` select a tripolar ocean statics source and scratch root, equivalent to ``run``'s ocean-statics options
 * A table_target with ``disabled: true`` is skipped entirely (logged, not processed) — toggle it from ``fremor map``'s MIP-table tree, or hand-edit the yaml
 * Minimal Syntax: ``fremor yaml -y [yamlfile] [options]``
 * Required Options:

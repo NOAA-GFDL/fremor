@@ -124,12 +124,14 @@ def _load_staggered_grid(ds: nc.Dataset, statics_ds: nc.Dataset,
 def load_tripolar_grid( ds: nc.Dataset,
                         netcdf_file: str,
                         prev_path: Optional[str] = None,
-                        local_var: Optional[str] = None ) -> dict:
+                        local_var: Optional[str] = None,
+                        ocean_statics_file: Optional[str] = None,
+                        ocean_statics_dir: Optional[str] = None ) -> dict:
     """
     Load tripolar ocean grid coordinates from an ocean statics file into the working dataset.
 
-    This function locates the appropriate ocean statics file (first attempting the gold-standard
-    archived file, then falling back to the FRE-bronx directory convention), reads geographic
+    This function stages an explicitly selected ocean statics file, or tries the default gold
+    file and then the FRE-bronx directory convention when none is selected. It reads geographic
     lat/lon coordinates for cell centers and corners, and writes ``lat``, ``lon``, ``lat_bnds``,
     ``lon_bnds``, ``yh_bnds``, and ``xh_bnds`` variables into ``ds`` in-place.
 
@@ -145,6 +147,10 @@ def load_tripolar_grid( ds: nc.Dataset,
     :param local_var: Variable whose horizontal dimensions select the grid staggering.
         If omitted, use the dataset's horizontal dimensions.
     :type local_var: str, optional
+    :param ocean_statics_file: Explicit tripolar ocean statics source, instead of the default gold file.
+    :type ocean_statics_file: str, optional
+    :param ocean_statics_dir: Scratch root for cached ocean statics; defaults to ``/net2/<user>``.
+    :type ocean_statics_dir: str, optional
     :raises FileNotFoundError: If the ocean statics file cannot be found through any fallback.
     :raises ValueError: If the number of h-point coordinates is inconsistent with the number of
         q-point coordinates, or staggered data do not match a global tripolar statics grid.
@@ -167,12 +173,15 @@ def load_tripolar_grid( ds: nc.Dataset,
     """
     fre_logger.info('netcdf_file is %s', netcdf_file)
 
-    # first, try the gold-standard archived ocean statics file
+    # An explicit selection must never silently fall back to another grid.
     statics_file_path = None
     try:
         statics_file_path = find_gold_ocean_statics_file(
-            put_copy_here=f'/net2/{getpass.getuser()}')
+            put_copy_here=ocean_statics_dir if ocean_statics_dir is not None else f'/net2/{getpass.getuser()}',
+            gold_file=ocean_statics_file)
     except (OSError, FileNotFoundError) as exc:
+        if ocean_statics_file is not None:
+            raise
         fre_logger.warning('gold statics lookup raised %s, trying FRE-bronx fallback', exc)
 
     # fall back to the legacy FRE-bronx directory convention if gold statics was unavailable

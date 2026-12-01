@@ -231,7 +231,9 @@ def rewrite_netcdf_file_var( mip_var_cfgs: dict = None,
                              ps_var: str = 'ps',
                              ps_searched: Optional[List[str]] = None,
                              exp_overrides: Optional[Dict[str, str]] = None,
-                             cmor_logfile: Optional[str] = None ) -> str:
+                             cmor_logfile: Optional[str] = None,
+                             ocean_statics_file: Optional[str] = None,
+                             ocean_statics_dir: Optional[str] = None ) -> str:
     """
     Rewrite the input NetCDF file for a target variable in a CMIP-compliant manner and write output using CMOR.
 
@@ -259,6 +261,10 @@ def rewrite_netcdf_file_var( mip_var_cfgs: dict = None,
     :param exp_overrides: Attributes set on CMOR's dataset over the experiment config's, e.g. the
                           cmor yaml's gridding, calendar and (CMIP7) frequency. See ``cmor_run_subtool``.
     :type exp_overrides: dict, optional
+    :param ocean_statics_file: Tripolar ocean statics source; see ``load_tripolar_grid``.
+    :type ocean_statics_file: str, optional
+    :param ocean_statics_dir: Scratch root for cached tripolar ocean statics.
+    :type ocean_statics_dir: str, optional
     :raises ValueError: If unsupported vertical dimensions or inconsistent grid dimensions are found.
     :raises FileNotFoundError: If required statics file for tripolar ocean grid is missing, or if
                                hybrid-sigma data has no surface-pressure file.
@@ -418,7 +424,9 @@ def rewrite_netcdf_file_var( mip_var_cfgs: dict = None,
     xh_bnds, yh_bnds = None, None
     if process_tripolar_data:
         tripolar_grid = load_tripolar_grid(ds=ds, netcdf_file=netcdf_file, prev_path=prev_path,
-                                           local_var=local_var)
+                                           local_var=local_var,
+                                           ocean_statics_file=ocean_statics_file,
+                                           ocean_statics_dir=ocean_statics_dir)
         lat      = tripolar_grid['lat']
         lon      = tripolar_grid['lon']
         lat_bnds = tripolar_grid['lat_bnds']
@@ -829,7 +837,9 @@ def cmorize_target_var_files(indir: str = None,
                              existing_outputs: Optional[List[Path]] = None,
                              reduce: Optional[str] = None,
                              static_file: Optional[str] = None,
-                             exp_overrides: Optional[Dict[str, str]] = None):
+                             exp_overrides: Optional[Dict[str, str]] = None,
+                             ocean_statics_file: Optional[str] = None,
+                             ocean_statics_dir: Optional[str] = None):
     """
     CMORize a target variable across all NetCDF files in a directory.
 
@@ -871,6 +881,10 @@ def cmorize_target_var_files(indir: str = None,
     :param exp_overrides: Attributes set on CMOR's dataset over the experiment config's, see
                           ``rewrite_netcdf_file_var``.
     :type exp_overrides: dict, optional
+    :param ocean_statics_file: Tripolar ocean statics source; see ``load_tripolar_grid``.
+    :type ocean_statics_file: str, optional
+    :param ocean_statics_dir: Scratch root for cached tripolar ocean statics.
+    :type ocean_statics_dir: str, optional
     :raises ValueError: See function body for details.
     :raises OSError: See function body for details.
     :raises Exception: See function body for details.
@@ -958,7 +972,9 @@ def cmorize_target_var_files(indir: str = None,
                                                           ps_var=ps_var,
                                                           ps_searched=ps_searched,
                                                           exp_overrides=exp_overrides,
-                                                          cmor_logfile=cmor_logfile )
+                                                          cmor_logfile=cmor_logfile,
+                                                          ocean_statics_file=ocean_statics_file,
+                                                          ocean_statics_dir=ocean_statics_dir )
             except Exception as exc:
                 if Path(cmor_logfile).exists():
                     fre_logger.info('CMOR logfile for this attempt: %s', cmor_logfile)
@@ -1031,7 +1047,9 @@ def cmorize_all_variables_in_dir(vars_to_run: Dict[str, Any],
                                  existing_outputs: Optional[List[Path]] = None,
                                  var_reduce: Optional[Dict[str, str]] = None,
                                  static_file: Optional[str] = None,
-                                 exp_overrides: Optional[Dict[str, str]] = None) -> int:
+                                 exp_overrides: Optional[Dict[str, str]] = None,
+                                 ocean_statics_file: Optional[str] = None,
+                                 ocean_statics_dir: Optional[str] = None) -> int:
     """
     CMORize all variables in a directory according to a variable mapping.
 
@@ -1066,6 +1084,10 @@ def cmorize_all_variables_in_dir(vars_to_run: Dict[str, Any],
     :param exp_overrides: Attributes set on CMOR's dataset over the experiment config's, see
                           ``rewrite_netcdf_file_var``.
     :type exp_overrides: dict, optional
+    :param ocean_statics_file: Tripolar ocean statics source; see ``load_tripolar_grid``.
+    :type ocean_statics_file: str, optional
+    :param ocean_statics_dir: Scratch root for cached tripolar ocean statics.
+    :type ocean_statics_dir: str, optional
     :return: 0 if last file processed was successful, 1 if last file processed failed, -1 if no files were processed.
     :rtype: int
 
@@ -1092,7 +1114,9 @@ def cmorize_all_variables_in_dir(vars_to_run: Dict[str, Any],
                                      ps_source=ps_source, ps_fallback=ps_fallback,
                                      existing_outputs=existing_outputs,
                                      reduce=(var_reduce or {}).get(local_var),
-                                     static_file=static_file, exp_overrides=exp_overrides)
+                                     static_file=static_file, exp_overrides=exp_overrides,
+                                     ocean_statics_file=ocean_statics_file,
+                                     ocean_statics_dir=ocean_statics_dir)
             return_status = 0
         except Exception as exc:
             return_status = 1
@@ -1141,7 +1165,9 @@ def cmor_run_subtool(indir: str = None,
                      ps_source: Optional[Dict[str, str]] = None,
                      ps_fallback: Optional[Dict[str, str]] = None,
                      skip_existing: bool = False,
-                     freq: Optional[str] = None) -> int:
+                     freq: Optional[str] = None,
+                     ocean_statics_file: Optional[str] = None,
+                     ocean_statics_dir: Optional[str] = None) -> int:
     """
     Main entry point for CMORization workflow, steering all routines in this file.
 
@@ -1190,6 +1216,11 @@ def cmor_run_subtool(indir: str = None,
     :param freq: FRE-bronx frequency of the input data, e.g. 'monthly'. For CMIP7 it sets the dataset's
                  ``frequency``, see ``rewrite_netcdf_file_var``. If None, the exp config's is used.
     :type freq: str, optional
+    :param ocean_statics_file: Tripolar ocean statics source; otherwise use the default gold file.
+        Only used when native tripolar coordinates need to be supplied.
+    :type ocean_statics_file: str, optional
+    :param ocean_statics_dir: Scratch root for cached tripolar ocean statics; defaults to ``/net2/<user>``.
+    :type ocean_statics_dir: str, optional
     :raises ValueError: If required parameters are missing or inconsistent.
     :raises FileNotFoundError: If required files do not exist.
     :return: 0 if successful.
@@ -1206,6 +1237,12 @@ def cmor_run_subtool(indir: str = None,
                         f'[{indir}, {json_table_config}, {json_exp_config}, {outdir}]')
     if json_var_list is None and not opt_var_name:
         raise ValueError('json_var_list is required unless opt_var_name is provided')
+
+    # Resolve before entering CMOR_tmp; these settings do not affect regular lat/lon grids.
+    if ocean_statics_file is not None:
+        ocean_statics_file = str(Path(ocean_statics_file).expanduser().resolve())
+    if ocean_statics_dir is not None:
+        ocean_statics_dir = str(Path(ocean_statics_dir).expanduser().resolve())
 
     # CHECK existence of the exp-specific metadata file
     if Path(json_exp_config).exists():
@@ -1414,4 +1451,6 @@ def cmor_run_subtool(indir: str = None,
                                          outdir, mip_var_cfgs, json_table_config, run_one_mode,
                                          ps_source=ps_source, ps_fallback=ps_fallback,
                                          existing_outputs=existing_outputs, var_reduce=var_reduce,
-                                         static_file=static_file, exp_overrides=exp_overrides )
+                                         static_file=static_file, exp_overrides=exp_overrides,
+                                         ocean_statics_file=ocean_statics_file,
+                                         ocean_statics_dir=ocean_statics_dir )
