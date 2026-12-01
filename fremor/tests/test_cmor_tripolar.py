@@ -3,12 +3,15 @@ tests for fremor.cmor_tripolar.load_tripolar_grid
 """
 
 from pathlib import Path
+import json
 
 import netCDF4
 import numpy as np
 import pytest
 
 from fremor import cmor_tripolar
+from fremor import cmor_run_subtool
+from fremor.cmor_helpers import check_dataset_for_ocean_grid
 from fremor.cmor_tripolar import load_tripolar_grid
 
 
@@ -63,29 +66,25 @@ def _make_mock_statics_nc(path: Path,
     ds.createDimension('yq', yq_size)
     ds.createDimension('xq', xq_size)
 
-    # 2-D center coordinates
-    geolat = ds.createVariable('geolat', 'f4', ('yh', 'xh'))
-    geolat[:] = np.linspace(-90, 90, yh_size * xh_size).reshape(yh_size, xh_size)
-    geolon = ds.createVariable('geolon', 'f4', ('yh', 'xh'))
-    geolon[:] = np.linspace(0, 60, yh_size * xh_size).reshape(yh_size, xh_size)
-
-    # 2-D corner (q-point) coordinates -- shape (yq, xq)
-    geolat_c = ds.createVariable('geolat_c', 'f4', ('yq', 'xq'))
-    geolat_c[:] = np.linspace(-90, 90, yq_size * xq_size).reshape(yq_size, xq_size)
-    geolon_c = ds.createVariable('geolon_c', 'f4', ('yq', 'xq'))
-    geolon_c[:] = np.linspace(0, 60, yq_size * xq_size).reshape(yq_size, xq_size)
-
     # 1-D axis coordinates
     yh_var = ds.createVariable('yh', 'f4', ('yh',))
     yh_var[:] = np.linspace(-80, 80, yh_size)
     xh_var = ds.createVariable('xh', 'f4', ('xh',))
-    xh_var[:] = np.linspace(0, 60, xh_size)
+    xh_var[:] = np.linspace(-300, 60, xq_size)[:-1] + 180 / xh_size
 
     # q-point 1-D coordinates (one element longer each axis)
     yq_var = ds.createVariable('yq', 'f4', ('yq',))
     yq_var[:] = np.linspace(-90, 90, yq_size)
     xq_var = ds.createVariable('xq', 'f4', ('xq',))
-    xq_var[:] = np.linspace(-10, 70, xq_size)
+    xq_var[:] = np.linspace(-300, 60, xq_size)
+
+    for suffix, dims in [('', ('yh', 'xh')), ('_c', ('yq', 'xq')),
+                         ('_u', ('yh', 'xq')), ('_v', ('yq', 'xh'))]:
+        for prefix in ('geolat', 'geolon'):
+            var = ds.createVariable(prefix + suffix, 'f4', dims)
+            yy, xx = np.meshgrid(ds.variables[dims[0]][:], ds.variables[dims[1]][:],
+                                 indexing='ij')
+            var[:] = yy if prefix == 'geolat' else xx
 
     ds.close()
 
@@ -105,7 +104,7 @@ def _make_mock_data_nc(path: Path, yh_size: int = YH_SIZE, xh_size: int = XH_SIZ
     yh_v = ds.createVariable('yh', 'f4', ('yh',))
     yh_v[:] = np.linspace(-80, 80, yh_size)
     xh_v = ds.createVariable('xh', 'f4', ('xh',))
-    xh_v[:] = np.linspace(0, 60, xh_size)
+    xh_v[:] = np.linspace(-300, 60, xh_size + 1)[:-1] + 180 / xh_size
     ds.close()
 
 
@@ -235,3 +234,134 @@ class TestLoadTripolarGrid:
         # 4. Assert that the specific uncovered warning line was executed
         assert 'gold statics lookup raised simulated gold statics failure' in caplog.text
         assert 'trying FRE-bronx fallback' in caplog.text
+
+
+@pytest.mark.parametrize('x_name,y_name,var_name', [
+    ('xq', 'yh', 'tauuo'),
+    ('xh', 'yq', 'tauvo'),
+    ('xq', 'yq', 'tauuo'),
+    ('xq', 'yh', 'uo'),
+])
+def test_staggered_tripolar_run(tmp_path, monkeypatch, cmip7_exp_config,
+                               x_name, y_name, var_name):
+    """CMOR preserves staggered data and selects its exact geographic coordinates."""
+    data_nc, statics_nc = _bronx_paths(tmp_path)
+    data_nc = data_nc.with_name(f'ocean_monthly.000101-000102.{var_name}.nc')
+    _make_mock_statics_nc(statics_nc)
+    with netCDF4.Dataset(statics_nc) as statics, netCDF4.Dataset(data_nc, 'w') as ds:
+        for name in (y_name, x_name):
+            # FRE may omit the first boundary q-point retained by the statics.
+            coords = statics.variables[name][1:] if name.endswith('q') \
+                else statics.variables[name][:]
+            ds.createDimension(name, len(coords))
+            coord = ds.createVariable(name, 'f8', (name,))
+            coord.axis = 'X' if name == x_name else 'Y'
+            coord.units = 'degrees_east' if name == x_name else 'degrees_north'
+            coord[:] = coords
+        assert check_dataset_for_ocean_grid(ds)
+        # Auxiliary coordinates must not override the science variable's staggering.
+        for name in ('xh', 'xq', 'yh', 'yq'):
+            if name not in ds.dimensions:
+                coords = statics.variables[name][:]
+                ds.createDimension(name, len(coords))
+                ds.createVariable(name, 'f8', (name,))[:] = coords
+        ds.createDimension('time', 2)
+        ds.createDimension('nv', 2)
+        time = ds.createVariable('time', 'f8', ('time',))
+        time.units = 'days since 0001-01-01'
+        time.calendar = 'noleap'
+        time.axis = 'T'
+        time[:] = [15.5, 45.]
+        ds.createVariable('time_bnds', 'f8', ('time', 'nv'))[:] = [[0, 31], [31, 59]]
+        dims = ('time', y_name, x_name)
+        if var_name == 'uo':
+            ds.createDimension('z_l', 2)
+            depth = ds.createVariable('z_l', 'f8', ('z_l',))
+            depth.axis = 'Z'
+            depth.units = 'm'
+            depth.positive = 'down'
+            depth[:] = [5., 15.]
+            dims = ('time', 'z_l', y_name, x_name)
+        var = ds.createVariable(var_name, 'f4', dims, fill_value=1.e20)
+        var.units = 'm s-1' if var_name == 'uo' else 'N m-2'
+        var.cell_methods = ' '.join(
+            f'{name}:{"point" if name.endswith("q") else "mean"}'
+            for name in (x_name, y_name)) + ' time: mean'
+        values = np.arange(var.size, dtype='f4').reshape(var.shape) / 100
+        var[:] = values
+
+        suffix = {('xq', 'yh'): '_u', ('xh', 'yq'): '_v', ('xq', 'yq'): '_c'}[
+            x_name, y_name]
+        y_slice = slice(1, None) if y_name.endswith('q') else slice(None)
+        x_slice = slice(1, None) if x_name.endswith('q') else slice(None)
+        expected_lat = statics.variables['geolat' + suffix][y_slice, x_slice]
+        expected_lon = statics.variables['geolon' + suffix][y_slice, x_slice] + 300
+
+    monkeypatch.setattr(cmor_tripolar, 'find_gold_ocean_statics_file', lambda **kw: None)
+    varlist = tmp_path / 'varlist.json'
+    varlist.write_text(json.dumps({var_name: var_name}), encoding='utf-8')
+    outdir = tmp_path / 'out'
+    assert cmor_run_subtool(
+        indir=str(data_nc.parent), json_var_list=str(varlist),
+        json_table_config='fremor/tests/test_files/cmip7-cmor-tables/tables/CMIP7_ocean.json',
+        json_exp_config=cmip7_exp_config, outdir=str(outdir),
+        grid='native tripolar', grid_label='g010', nom_res='25 km',
+        calendar_type='noleap', freq='monthly',
+    ) == 0
+    outputs = list(outdir.rglob(f'{var_name}_*.nc'))
+    assert len(outputs) == 1
+    with netCDF4.Dataset(outputs[0]) as ds:
+        assert np.array_equal(ds.variables[var_name][:], values)
+        assert np.allclose(ds.variables['latitude'][:], expected_lat)
+        assert np.allclose(ds.variables['longitude'][:], expected_lon)
+        assert ds.variables['vertices_latitude'].shape == (*expected_lat.shape, 4)
+        assert ds.variables['vertices_longitude'].shape == (*expected_lon.shape, 4)
+
+
+@pytest.mark.parametrize('x_name,y_name,latitude,longitude', [
+    ('xq', 'yh', [0, 0, -90, -90], [-210, -30, -30, -210]),
+    ('xh', 'yq', [-80, -80, -90, -90], [-120, -300, -300, -120]),
+    ('xq', 'yq', [-80, -80, -90, -90], [-210, -30, -30, -210]),
+])
+def test_staggered_vertices_seam_and_boundary(tmp_path, x_name, y_name, latitude, longitude):
+    """Western seam and southern boundary cells use the actual opposite stagger points."""
+    statics_nc = tmp_path / 'static.nc'
+    _make_mock_statics_nc(statics_nc, yh_size=2, xh_size=2)
+    with netCDF4.Dataset(statics_nc) as ds:
+        assert np.allclose(
+            cmor_tripolar._staggered_vertices(ds, 'geolat', x_name, y_name)[0, 0], latitude)
+        vertices = cmor_tripolar._staggered_vertices(ds, 'geolon', x_name, y_name)
+        assert np.allclose(vertices[0, 0], longitude)
+        if x_name == 'xq':
+            assert np.array_equal(vertices[:, 0], vertices[:, -1])
+
+
+@pytest.mark.parametrize('x_name,expected', [
+    ('xh', [-120, 60, -300, -120]),
+    ('xq', [-30, -210, -30, -210]),
+])
+def test_staggered_vertices_north_fold(tmp_path, x_name, expected):
+    """North-facing cells cross the fold into the reflected last tracer row."""
+    statics_nc = tmp_path / 'static.nc'
+    _make_mock_statics_nc(statics_nc, yh_size=2, xh_size=2)
+    with netCDF4.Dataset(statics_nc) as ds:
+        vertices = cmor_tripolar._staggered_vertices(ds, 'geolon', x_name, 'yq')
+        assert np.allclose(vertices[-1, 0], expected)
+
+
+@pytest.mark.parametrize('mismatch', ['offset', 'spacing'])
+def test_staggered_axis_rejects_mismatched_statics(tmp_path, mismatch):
+    """A same-sized but geographically different grid cannot silently borrow the gold grid."""
+    statics_nc = tmp_path / 'static.nc'
+    data_nc = tmp_path / 'data.nc'
+    _make_mock_statics_nc(statics_nc)
+    with netCDF4.Dataset(statics_nc) as statics, netCDF4.Dataset(data_nc, 'w') as ds:
+        values = statics.variables['xq'][:]
+        if mismatch == 'offset':
+            values += 1
+        else:
+            values[1] += 1
+        ds.createDimension('xq', len(values))
+        ds.createVariable('xq', 'f4', ('xq',))[:] = values
+        with pytest.raises(ValueError, match='xq coordinates do not match'):
+            cmor_tripolar._staggered_axis(ds, statics, 'xq')

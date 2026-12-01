@@ -297,12 +297,6 @@ def rewrite_netcdf_file_var( mip_var_cfgs: dict = None,
     wavelength_axis = scalar_wavelength_axis(ds, local_var, target_var, mip_var_cfgs)
     var_dim_with_scalars = var_dim + len(scalar_coords) + int(wavelength_axis is not None)
 
-    # CMORizing ocean grids are implemented only for scalar quantities valued at the central T/h-point of the grid cell.
-    # https://en.wikipedia.org/wiki/Arakawa_grids heavily consulted for this work.
-    # we also need to do:
-    # - ice tripolar cases
-    # - vector cases (quantities valued on edges in B/C/D for ocean and ice)
-    # - probably others that i cannot currently fathom but will bump into.
     fre_logger.info('checking input netcdf file for oceangrid condition')
     uses_ocean_grid = check_dataset_for_ocean_grid(ds)
     if uses_ocean_grid:
@@ -422,7 +416,8 @@ def rewrite_netcdf_file_var( mip_var_cfgs: dict = None,
     xh, yh = None, None
     xh_bnds, yh_bnds = None, None
     if process_tripolar_data:
-        tripolar_grid = load_tripolar_grid(ds=ds, netcdf_file=netcdf_file, prev_path=prev_path)
+        tripolar_grid = load_tripolar_grid(ds=ds, netcdf_file=netcdf_file, prev_path=prev_path,
+                                           local_var=local_var)
         lat      = tripolar_grid['lat']
         lon      = tripolar_grid['lon']
         lat_bnds = tripolar_grid['lat_bnds']

@@ -8,7 +8,7 @@ processed on a native MOM6 tripolar grid.
 
 Functions
 ---------
-- ``load_tripolar_grid(ds, netcdf_file, prev_path)``
+- ``load_tripolar_grid(ds, netcdf_file, prev_path, local_var)``
 
 Notes
 -----
@@ -25,6 +25,7 @@ import shutil
 from typing import Optional
 
 import netCDF4 as nc
+import numpy as np
 
 from .cmor_helpers import ( print_data_minmax, from_ds_get_this,
                             find_statics_file, find_gold_ocean_statics_file )
@@ -32,9 +33,98 @@ from .cmor_helpers import ( print_data_minmax, from_ds_get_this,
 fre_logger = logging.getLogger(__name__)
 
 
+def _staggered_vertices(statics_ds: nc.Dataset, prefix: str,
+                        x_name: str, y_name: str) -> np.ndarray:
+    """Build dual-cell vertices from opposite stagger points on a global MOM grid."""
+    suffix = {('xh', 'yq'): '_u', ('xq', 'yh'): '_v', ('xq', 'yq'): ''}[
+        x_name, y_name]
+    points = statics_ds.variables[prefix + suffix][:]
+    if y_name == 'yq':
+        # Clip southern boundary cells to the domain; cross the northern tripolar fold.
+        south_suffix = '_c' if x_name == 'xh' else '_v'
+        south = statics_ds.variables[prefix + south_suffix][0:1, :]
+        north = points[-1:, ::-1]
+        points = np.ma.concatenate((south, points, north), axis=0)
+    if x_name == 'xq':
+        # The q axis includes both ends of the cyclic seam.
+        points = np.ma.concatenate((points[:, -1:], points, points[:, :1]), axis=1)
+    return np.ma.stack((points[1:, 1:], points[1:, :-1],
+                        points[:-1, :-1], points[:-1, 1:]), axis=-1)
+
+
+def _staggered_axis(ds: nc.Dataset, statics_ds: nc.Dataset, name: str) -> tuple:
+    """Match the data axis to statics, including FRE's omitted first q-point."""
+    coords = ds.variables[name][:]
+    static_coords = statics_ds.variables[name][:]
+    starts = np.flatnonzero(np.isclose(static_coords, coords[0]))
+    if starts.size == 0:
+        raise ValueError(f'{name} coordinates do not match the ocean statics')
+    start = int(starts[0])
+    stop = start + len(coords)
+    if stop > len(static_coords) or not np.allclose(static_coords[start:stop], coords):
+        raise ValueError(f'{name} coordinates do not match the ocean statics')
+    opposite = statics_ds.variables[name[0] + ('h' if name.endswith('q') else 'q')][:]
+    if name == 'xq':
+        opposite = np.ma.concatenate(([opposite[-1] - 360], opposite,
+                                      [opposite[0] + 360]))
+    elif name == 'yq':
+        opposite = np.ma.concatenate(([static_coords[0]], opposite,
+                                      [2 * static_coords[-1] - opposite[-1]]))
+    bounds = np.ma.column_stack((opposite[:-1], opposite[1:]))[start:stop]
+    return slice(start, stop), bounds + 300. if name.startswith('x') else bounds
+
+
+def _load_staggered_grid(ds: nc.Dataset, statics_ds: nc.Dataset,
+                         x_name: str, y_name: str) -> dict:
+    """Load exact face/corner coordinates and their staggered dual-cell bounds."""
+    for name in ('x', 'y'):
+        if len(statics_ds.dimensions[name + 'q']) != len(statics_ds.dimensions[name + 'h']) + 1:
+            raise ValueError(f'{name} statics dimensions require hpoint_dim == qpoint_dim-1')
+    if not np.isclose(np.ptp(statics_ds.variables['xq'][:]), 360.) or \
+       not np.isclose(statics_ds.variables['yq'][-1], 90.):
+        raise ValueError('staggered tripolar bounds require a global cyclic grid with a northern fold')
+    slices = []
+    axis_bounds = []
+    for name in (y_name, x_name):
+        selection, bounds = _staggered_axis(ds, statics_ds, name)
+        slices.append(selection)
+        axis_bounds.append(bounds)
+    suffix = {('xh', 'yq'): '_v', ('xq', 'yh'): '_u', ('xq', 'yq'): '_c'}[
+        x_name, y_name]
+    for target, source in [('lat', 'geolat'), ('lon', 'geolon')]:
+        if source + suffix not in statics_ds.variables:
+            raise ValueError(f'ocean statics lacks {source + suffix} for the {y_name}/{x_name} grid')
+        coord = statics_ds.variables[source + suffix]
+        if coord.dimensions != (y_name, x_name):
+            raise ValueError(f'{source + suffix} must have dimensions {(y_name, x_name)}')
+        values = coord[tuple(slices)]
+        vertices = _staggered_vertices(statics_ds, source, x_name, y_name)[tuple(slices)]
+        if target == 'lon':
+            values = values + 300.
+            vertices = vertices + 300.
+        ds.createVariable(target, values.dtype, (y_name, x_name))[:] = values
+        if 'vertex' not in ds.dimensions:
+            ds.createDimension('vertex', 4)
+        ds.createVariable(target + '_bnds', vertices.dtype,
+                          (y_name, x_name, 'vertex'))[:] = vertices
+    fre_logger.info('using %s/%s staggered coordinates and dual-cell bounds', y_name, x_name)
+    if 'nv' not in ds.dimensions:
+        ds.createDimension('nv', 2)
+    for name, bounds in zip((y_name, x_name), axis_bounds):
+        ds.createVariable(name + '_bnds', bounds.dtype, (name, 'nv'))[:] = bounds
+    # Keep the existing return keys for the projected axes, regardless of staggering.
+    return {
+        'lat': ds.variables['lat'], 'lon': ds.variables['lon'],
+        'lat_bnds': ds.variables['lat_bnds'], 'lon_bnds': ds.variables['lon_bnds'],
+        'yh': ds.variables[y_name][:], 'xh': ds.variables[x_name][:] + 300.,
+        'yh_bnds': ds.variables[y_name + '_bnds'], 'xh_bnds': ds.variables[x_name + '_bnds'],
+    }
+
+
 def load_tripolar_grid( ds: nc.Dataset,
                         netcdf_file: str,
-                        prev_path: Optional[str] = None ) -> dict:
+                        prev_path: Optional[str] = None,
+                        local_var: Optional[str] = None ) -> dict:
     """
     Load tripolar ocean grid coordinates from an ocean statics file into the working dataset.
 
@@ -52,13 +142,16 @@ def load_tripolar_grid( ds: nc.Dataset,
     :param prev_path: Path to the previous file (used as a hint for locating the statics file
         under the legacy FRE-bronx directory convention).
     :type prev_path: str, optional
+    :param local_var: Variable whose horizontal dimensions select the grid staggering.
+        If omitted, use the dataset's horizontal dimensions.
+    :type local_var: str, optional
     :raises FileNotFoundError: If the ocean statics file cannot be found through any fallback.
     :raises ValueError: If the number of h-point coordinates is inconsistent with the number of
-        q-point coordinates (i.e. ``hpoint_dim != qpoint_dim - 1``).
+        q-point coordinates, or staggered data do not match a global tripolar statics grid.
     :return: Dictionary containing the grid coordinate arrays written into ``ds``:
 
-        - ``lat``: 2-D cell-center latitude variable (``netCDF4.Variable``).
-        - ``lon``: 2-D cell-center longitude variable (``netCDF4.Variable``).
+        - ``lat``: 2-D native-point latitude variable (``netCDF4.Variable``).
+        - ``lon``: 2-D native-point longitude variable (``netCDF4.Variable``).
         - ``lat_bnds``: 2-D cell-corner latitude bounds variable (``netCDF4.Variable``).
         - ``lon_bnds``: 2-D cell-corner longitude bounds variable (``netCDF4.Variable``).
         - ``yh``: 1-D projected y-axis coordinate array (``numpy.ndarray``).
@@ -66,6 +159,11 @@ def load_tripolar_grid( ds: nc.Dataset,
         - ``yh_bnds``: 1-D y-axis bounds variable (``netCDF4.Variable``).
         - ``xh_bnds``: 1-D x-axis bounds variable (``netCDF4.Variable``).
     :rtype: dict
+
+    Staggered fields use geolat/geolon_u, _v or _c at their native locations. Dual-cell
+    vertices come from the opposite stagger points, with cyclic longitude and a northern
+    tripolar fold. Southern boundary cells are clipped to the domain boundary.
+    The legacy ``yh``/``xh`` return keys hold the selected y/x axes, including q axes.
     """
     fre_logger.info('netcdf_file is %s', netcdf_file)
 
@@ -99,6 +197,18 @@ def load_tripolar_grid( ds: nc.Dataset,
 
     # statics file read
     statics_ds = nc.Dataset(statics_file_path, 'r')
+
+    dimensions = ds.variables[local_var].dimensions if local_var else ds.dimensions
+    x_name = next((name for name in ('xh', 'xq') if name in dimensions), None)
+    y_name = next((name for name in ('yh', 'yq') if name in dimensions), None)
+    if x_name is None or y_name is None:
+        statics_ds.close()
+        raise ValueError('tripolar data requires both an xh/xq and a yh/yq dimension')
+    if (x_name, y_name) != ('xh', 'yh'):
+        try:
+            return _load_staggered_grid(ds, statics_ds, x_name, y_name)
+        finally:
+            statics_ds.close()
 
     # grab the h-point lat and lon
     fre_logger.info('reading yh, xh')
@@ -164,6 +274,7 @@ def load_tripolar_grid( ds: nc.Dataset,
     fre_logger.info('reading geolat and geolon coordinates of cell corners from statics file')
     lat_c = from_ds_get_this(statics_ds, 'geolat_c')
     lon_c = from_ds_get_this(statics_ds, 'geolon_c') + 300.
+    statics_ds.close()
 
     fre_logger.info('')
     print_data_minmax(lat_c, 'lat_c')

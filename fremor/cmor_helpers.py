@@ -618,7 +618,7 @@ def get_iso_datetime_ranges( var_filenames: List[str],
 
 def check_dataset_for_ocean_grid( ds: Dataset) -> bool:
     """
-    Check if a netCDF4.Dataset uses an ocean grid (i.e., contains 'xh' or 'yh' variables).
+    Check if a netCDF4.Dataset uses a native ocean grid (xh/xq and/or yh/yq).
 
     :param ds: Dataset to be checked.
     :type ds: netCDF4.Dataset
@@ -627,12 +627,11 @@ def check_dataset_for_ocean_grid( ds: Dataset) -> bool:
 
     .. note:: Logs a warning if an ocean grid is detected.
     """
-    ds_var_keys = list(ds.variables.keys())
-    uses_ocean_grid = any(['xh' in ds_var_keys, 'yh' in ds_var_keys])
+    uses_ocean_grid = any(name in ds.variables for name in ('xh', 'xq', 'yh', 'yq'))
     if uses_ocean_grid:
         fre_logger.warning(
             '\n----------------------------------------------------------------------------------\n'
-            ' \'xh\' found in var_list: ocean grid req\'d\n'
+            ' native ocean coordinates found: ocean grid req\'d\n'
             '     sometimes i don\'t cmorize right! check me!\n'
             '----------------------------------------------------------------------------------\n'
         )
