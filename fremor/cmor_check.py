@@ -776,6 +776,25 @@ def _attr_status(mip_values: list, input_value: Optional[str]) -> str:
     return 'ok' if _normalize_attr_value(input_value) in normalized_targets else 'mismatch'
 
 
+def _cell_methods_status(mip_values: list, input_value: Optional[str]) -> str:
+    """Distinguish missing unqualified area metadata from conflicting methods or masks."""
+    def normalized(value):
+        return re.sub(r'\s*:\s*', ': ', _normalize_attr_value(value))
+
+    targets = [normalized(value) for value in mip_values]
+    source = normalized(input_value) if input_value else input_value
+    status = _attr_status(targets, source)
+    if status != 'mismatch':
+        return status
+
+    # FRE may declare only the temporal method. Do not infer the missing spatial operation.
+    for target in targets:
+        temporal_only = re.sub(r'^area: (?:mean )?(?=time:)', '', target)
+        if temporal_only != target and source == temporal_only:
+            return 'incomplete'
+    return 'mismatch'
+
+
 def _input_attrs(nc_path: str, local_var: str) -> Union[dict, object]:
     """Best-effort read of an input file's 'units' and 'cell_methods' attributes for
     local_var. Only header metadata is inspected, never array data.
@@ -818,10 +837,13 @@ def _attrs_finding(mip_units: list, mip_cell_methods: list, files: list,
         }
 
     units_status = _attr_status(mip_units, input_attrs.get('units'))
-    cell_methods_status = _attr_status(mip_cell_methods, input_attrs.get('cell_methods'))
+    cell_methods_status = _cell_methods_status(mip_cell_methods, input_attrs.get('cell_methods'))
+    status = 'mismatch'
+    if units_status == 'ok' and cell_methods_status in {'ok', 'incomplete'}:
+        status = cell_methods_status
 
-    return {
-        'status': 'ok' if units_status == 'ok' and cell_methods_status == 'ok' else 'mismatch',
+    finding = {
+        'status': status,
         'file': str(representative),
         'units': {
             'status': units_status,
@@ -834,6 +856,15 @@ def _attrs_finding(mip_units: list, mip_cell_methods: list, files: list,
             'input': input_attrs.get('cell_methods'),
         },
     }
+    if cell_methods_status == 'incomplete':
+        finding['cell_methods']['reason'] = (
+            'temporal methods match an unqualified table entry, but input omits area metadata; '
+            'confirm the spatial operation rather than assuming equivalence')
+    if input_attrs.get('units') == '0-1' and '1' in mip_units:
+        finding['units']['reason'] = (
+            "'0-1' describes a range, not a CF unit; confirm fractional values and use '1'; "
+            'no unit conversion or metadata rewrite is inferred')
+    return finding
 
 
 # ---------------------------------------------------------------------------
@@ -1291,6 +1322,7 @@ def _attrs_findings(var_entry: dict) -> list:
             findings.append((color, (
                 f"{field_name}={field['status']} "
                 f"(table wants {field['mip_table']}, input has {field['input']!r})"
+                + (f": {field['reason']}" if field.get('reason') else '')
             )))
     return findings
 

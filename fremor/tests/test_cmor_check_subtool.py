@@ -1255,9 +1255,14 @@ def _prepare_offline_range_check(root):
     return yamlfile, nc_path
 
 
-def test_cmor_check_subtool_attrs_ok(temp_dir, capsys): # pylint: disable=redefined-outer-name
-    ''' check_attrs: matching units/cell_methods remain in structured data but are hidden from
-    the human-readable report '''
+@pytest.mark.parametrize('input_methods,expected_status', [
+    ('area: time: mean', 'ok'),
+    ('area :  time : mean', 'ok'),
+    ('time: mean', 'incomplete'),
+    ('time: maximum', 'mismatch'),
+])
+def test_cmor_check_subtool_attrs_spatial_metadata(temp_dir, capsys, input_methods, expected_status): # pylint: disable=redefined-outer-name
+    ''' matching attributes are hidden; incomplete area metadata and genuine conflicts remain visible '''
     temp_root = Path(temp_dir)
     tables_dir = temp_root / 'tables'
     tables_dir.mkdir()
@@ -1278,15 +1283,62 @@ def test_cmor_check_subtool_attrs_ok(temp_dir, capsys): # pylint: disable=redefi
     comp_dir = _input_dir(pp_dir, 'atmos')
     _write_input_nc_with_attrs(
         comp_dir / 'atmos.197901-198312.tas.nc', 'tas',
-        units='K', cell_methods='area: time: mean'
+        units='K', cell_methods=input_methods
     )
 
     report = cmor_check_subtool(yamlfile=yamlfile, check_attrs=True)
     attrs = report['Amon']['files']['tas']['attrs']
-    assert attrs['status'] == 'ok'
+    assert attrs['status'] == expected_status
     assert attrs['units']['status'] == 'ok'
-    assert attrs['cell_methods']['status'] == 'ok'
-    assert 'attrs=' not in capsys.readouterr().out
+    assert attrs['cell_methods']['status'] == expected_status
+    assert attrs['cell_methods']['input'] == input_methods
+    assert attrs['cell_methods']['mip_table'] == ['area: time: mean']
+    output = capsys.readouterr().out
+    if expected_status == 'ok':
+        assert 'cell_methods=' not in output
+    else:
+        assert f'cell_methods={expected_status}' in output
+    if expected_status == 'incomplete':
+        assert 'confirm the spatial operation' in output
+
+
+@pytest.mark.parametrize('table_methods,input_methods,expected', [
+    ('area: mean time: mean', 'time: mean', 'incomplete'),
+    ('area: mean where land time: mean', 'time: mean', 'mismatch'),
+    ('area: time: mean where ice_sheet', 'time: mean', 'mismatch'),
+    ('area: time: mean where ice_sheet', 'time: mean where ice_sheet', 'incomplete'),
+    ('area: time: mean', 'time: mean where land', 'mismatch'),
+    ('area: mean time: mean', 'area: point time: mean', 'mismatch'),
+    ('area: time: mean', 'time: mean within days', 'mismatch'),
+    ('area: mean time: maximum', 'time: mean', 'mismatch'),
+    ('area: sum time: mean', 'time: mean', 'mismatch'),
+    ('area: time: mean', None, 'missing'),
+])
+def test_attrs_missing_area_does_not_hide_qualifiers(tmp_path, table_methods, input_methods, expected):
+    ''' missing area metadata is uncertain, not permission to drop masks or different operations '''
+    path = tmp_path / 'atmos.000101-000512.tas.nc'
+    _write_input_nc_with_attrs(path, 'tas', units='K', cell_methods=input_methods)
+    attrs = check_module._attrs_finding(['K'], [table_methods], [path])
+    assert attrs['cell_methods']['status'] == expected
+    assert attrs['cell_methods']['input'] == input_methods
+
+
+@pytest.mark.parametrize('input_units,expected', [('0-1', 'mismatch'), ('%', 'mismatch'),
+                                                 ('1', 'ok'), (None, 'missing')])
+def test_attrs_fraction_notation_remains_actionable(tmp_path, input_units, expected):
+    ''' do not equate range-style units or percentages with dimensionless fractions '''
+    path = tmp_path / 'ice.000101-000512.sitimefrac.nc'
+    _write_input_nc_with_attrs(path, 'sitimefrac', units=input_units, cell_methods='time: mean')
+    attrs = check_module._attrs_finding(['1'], ['area: time: mean'], [path])
+    assert attrs['units']['status'] == expected
+    assert attrs['units']['input'] == input_units
+    assert attrs['status'] == ('incomplete' if expected == 'ok' else 'mismatch')
+    if input_units == '0-1':
+        assert 'confirm fractional values' in attrs['units']['reason']
+        assert 'no unit conversion' in attrs['units']['reason']
+        findings = check_module._attrs_findings({'attrs': attrs})
+        assert any(color == 'red' and 'confirm fractional values' in text
+                   for color, text in findings)
 
 
 def test_cmor_check_subtool_attrs_units_mismatch(temp_dir, capsys): # pylint: disable=redefined-outer-name
