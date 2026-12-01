@@ -204,7 +204,7 @@ workflows are supported. Available subcommands:
    - ``fremor check -y cmor.yaml --check-exp-config``
 
 Pressure-level findings
-~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~
 
 ``vertical_dim_mismatch`` is not permission to rename a model/reference
 coordinate to ``plevNN``. Supply data on the table's requested pressure levels,
