@@ -4,5 +4,5 @@
 
 | Version          | Supported          |
 | ---------------- | ------------------ |
-| 0.9.9 or greater | :white_check_mark: |
-| less than 0.9.9  | :x:                |
+| 1.0.0 or greater | :white_check_mark: |
+| less than 1.0.0  | :x:                |
