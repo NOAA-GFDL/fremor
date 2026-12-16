@@ -472,6 +472,27 @@ def test_cli_fremor_run_help():
     assert result.exit_code == 0
 
 
+@patch('fremor.cli.cmor_run_subtool', return_value=1)
+def test_cli_fremor_run_explicit_brand(mock_subtool):
+    """Require one local variable and surface a failed explicitly branded run."""
+    args = ['run', '-d', 'input', '-r', 'table.json', '-p', 'exp.json', '-o', 'output',
+            '--varlist', 'vars.json', '--brand', 'tavg-p19-hxy-air']
+    result = runner.invoke(fremor, args=args)
+    assert result.exit_code == 2
+    assert '--brand requires --opt-var-name' in result.output
+    mock_subtool.assert_not_called()
+
+    result = runner.invoke(fremor, args=args + ['--opt-var-name', 'ucomp'])
+    assert result.exit_code == 1
+    assert 'could not CMORize' in result.output
+    assert mock_subtool.call_args.kwargs['brand'] == 'tavg-p19-hxy-air'
+
+    mock_subtool.side_effect = ValueError('brand override is only supported for CMIP7')
+    result = runner.invoke(fremor, args=args + ['--opt-var-name', 'ucomp'])
+    assert result.exit_code == 1
+    assert 'Error: brand override is only supported for CMIP7' in result.output
+
+
 @patch('fremor.cli.cmor_run_subtool')
 def test_cli_fremor_run_ocean_statics_options(mock_subtool):
     """tripolar-only source and scratch options are forwarded to the run pipeline"""

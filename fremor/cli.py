@@ -312,6 +312,8 @@ def find(varlist, table_config_dir, opt_var_name):
               help='Variable to process. With --varlist, selects a local variable and preserves '
                    'its MIP mapping. Without --varlist, the name is used for both.',
               required=False)
+@click.option('--brand', type=str,
+              help='Select a CMIP7 table brand explicitly. Requires --opt-var-name.')
 @click.option('-g', '--grid-label', '--grid_label', type = str, default = None,
               help = 'label representing grid type of input data, e.g. gn for native or gr for regridded, ' + \
                      'replaces the grid_label field in the CMOR experiment configuration file. The label must ' + \
@@ -346,31 +348,41 @@ def find(varlist, table_config_dir, opt_var_name):
               help='Scratch root for cached tripolar ocean statics. Default: /net2/<user>.')
 def run(indir, varlist, table_config, exp_config, outdir, run_one, opt_var_name,
         grid_label, grid_desc, nom_res, start, stop, calendar, freq,
-        ocean_statics_file, ocean_statics_dir):
+        ocean_statics_file, ocean_statics_dir, brand):
     """
     Rewrite climate model output files with CMIP-compliant metadata for down-stream publishing
     """
+    if brand is not None and not opt_var_name:
+        raise click.UsageError('--brand requires --opt-var-name')
     if varlist is None and not opt_var_name:
         raise click.UsageError('either --varlist or --opt-var-name must be provided')
 
-    cmor_run_subtool(
-        indir = indir,
-        json_var_list = varlist,
-        json_table_config = table_config,
-        json_exp_config = exp_config,
-        outdir = outdir,
-        run_one_mode = run_one,
-        opt_var_name = opt_var_name,
-        grid = grid_desc,
-        grid_label = grid_label,
-        nom_res = nom_res,
-        start = start,
-        stop = stop,
-        calendar_type = calendar,
-        freq = freq,
-        ocean_statics_file = ocean_statics_file,
-        ocean_statics_dir = ocean_statics_dir
-    )
+    try:
+        status = cmor_run_subtool(
+            indir = indir,
+            json_var_list = varlist,
+            json_table_config = table_config,
+            json_exp_config = exp_config,
+            outdir = outdir,
+            run_one_mode = run_one,
+            opt_var_name = opt_var_name,
+            grid = grid_desc,
+            grid_label = grid_label,
+            nom_res = nom_res,
+            start = start,
+            stop = stop,
+            calendar_type = calendar,
+            freq = freq,
+            ocean_statics_file = ocean_statics_file,
+            ocean_statics_dir = ocean_statics_dir,
+            brand = brand,
+        )
+    except ValueError as exc:
+        if brand is None:
+            raise
+        raise click.ClickException(str(exc)) from exc
+    if brand is not None and status != 0:
+        raise click.ClickException(f'could not CMORize {opt_var_name!r} with brand {brand!r}')
 
 
 @fremor.command('varlist')

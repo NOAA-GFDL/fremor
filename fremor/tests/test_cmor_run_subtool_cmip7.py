@@ -404,6 +404,140 @@ def test_fre_cmor_run_subtool_cmip7_opt_var_name_selects_varlist_mapping(
     assert captured['vars_to_run'] == {'LWP': 'sos'}
 
 
+@pytest.fixture(name='cmip7_plev19_wind')
+def _make_cmip7_plev19_wind(tmp_path):
+    """Build a monthly FRE wind file missing the CMIP7 area qualifier."""
+    indir = tmp_path / 'input'
+    indir.mkdir()
+    input_file = indir / 'atmos_cmip.186901-186902.ucomp.nc'
+    bounds = [[0, 31], [31, 59]]
+    plev19 = [100000, 92500, 85000, 70000, 60000, 50000, 40000, 30000, 25000,
+              20000, 15000, 10000, 7000, 5000, 3000, 2000, 1000, 500, 100]
+    values = np.arange(2 * 19 * 2 * 2, dtype=np.float32).reshape(2, 19, 2, 2)
+    with netCDF4.Dataset(input_file, 'w') as ds:
+        ds.createDimension('bnds', 2)
+        for name, axis, axis_units, coords in [
+            ('time', 'T', 'days since 1869-01-01 00:00:00', np.mean(bounds, axis=1)),
+            ('plev19', 'Z', 'Pa', plev19),
+            ('lat', 'Y', 'degrees_N', [-45, 45]),
+            ('lon', 'X', 'degrees_E', [90, 270]),
+        ]:
+            ds.createDimension(name, len(coords))
+            coord = ds.createVariable(name, 'f8', (name,))
+            coord.axis = axis
+            coord.units = axis_units
+            coord[:] = coords
+        ds['time'].calendar = 'julian'
+        for name, cell_bounds in [
+            ('time', bounds), ('lat', [[-90, 0], [0, 90]]), ('lon', [[0, 180], [180, 360]]),
+        ]:
+            ds[name].bounds = f'{name}_bnds'
+            ds.createVariable(f'{name}_bnds', 'f8', (name, 'bnds'))[:] = cell_bounds
+        wind = ds.createVariable('ucomp', 'f4', ('time', 'plev19', 'lat', 'lon'),
+                                 fill_value=1.e20)
+        wind.units = 'm/s'
+        wind.standard_name = 'eastward_wind'
+        wind.cell_methods = 'time: mean'
+        wind[:] = values
+
+    varlist = tmp_path / 'varlist.json'
+    varlist.write_text(json.dumps({'ucomp': 'ua', 'other': 'ta'}), encoding='utf-8')
+    return input_file, values, {
+        'indir': str(indir),
+        'json_var_list': str(varlist),
+        'json_table_config': f'{CMIP7_TABLE_REPO_PATH}/tables/CMIP7_atmos.json',
+        'json_exp_config': CMIP7_EXP_CONFIG,
+        'outdir': str(tmp_path / 'output'),
+        'opt_var_name': 'ucomp',
+        'freq': 'monthly',
+    }
+
+
+def test_explicit_brand_cmorizes_plev19_without_input_mask(cmip7_plev19_wind, caplog, tmp_path):
+    """An explicit p19 brand recovers monthly ua without editing the pp file."""
+    input_file, values, run_kwargs = cmip7_plev19_wind
+    original = input_file.read_bytes()
+    assert cmor_run_subtool(**run_kwargs) == 1
+    assert 'none survived disambiguation filtering' in caplog.text
+
+    config = json.loads(Path(run_kwargs['json_exp_config']).read_text(encoding='utf-8'))
+    config['mip_era'] = 'cmip7'
+    exp_config = tmp_path / 'experiment.json'
+    exp_config.write_text(json.dumps(config), encoding='utf-8')
+    run_kwargs['json_exp_config'] = str(exp_config)
+    brand = 'tavg-p19-hxy-air'
+    assert cmor_run_subtool(**run_kwargs, brand=brand) == 0
+    outputs = list(Path(run_kwargs['outdir']).rglob('*.nc'))
+    assert len(outputs) == 1
+    assert outputs[0].name.startswith(f'ua_{brand}_')
+    with netCDF4.Dataset(outputs[0]) as ds:
+        np.testing.assert_array_equal(ds['ua'][:], values)
+        assert ds['ua'].shape == (2, 19, 2, 2)
+        assert 'time: mean where air' in ds['ua'].cell_methods
+    assert input_file.read_bytes() == original
+
+    caplog.clear()
+    assert cmor_run_subtool(**run_kwargs, brand=brand, skip_existing=True) == 0
+    assert 'skipped 1 of 1 input file(s)' in caplog.text
+
+
+@pytest.mark.parametrize('brand,attrs,message', [
+    ('tavg-p39-hy-air', {}, 'expected 3 dimensions, got 4'),
+    ('tavg-al-hxy-u', {}, "input vertical dimension 'plev19'"),
+    ('tavg-p19-hxy-air', {'cell_methods': 'time: sum'}, 'temporal cell methods'),
+    ('tavg-p19-hxy-air', {'cell_methods': 'time: mean where land'}, 'masking suffix air'),
+    ('tavg-p19-hxy-air', {'standard_name': 'northward_wind'}, 'standard_name'),
+    ('tavg-p19-hxy-air', {'units': ''}, 'input has no units value'),
+])
+def test_explicit_brand_rejects_incompatible_input(cmip7_plev19_wind, caplog,
+                                                   brand, attrs, message):
+    """An explicit brand does not override conflicting dimensions or metadata."""
+    input_file, _, run_kwargs = cmip7_plev19_wind
+    with netCDF4.Dataset(input_file, 'r+') as ds:
+        ds['ucomp'].setncatts(attrs)
+    assert cmor_run_subtool(**run_kwargs, brand=brand) == 1
+    assert message in caplog.text
+    assert not list(Path(run_kwargs['outdir']).rglob('*.nc'))
+
+
+def test_explicit_brand_does_not_relabel_incompatible_units(cmip7_plev19_wind):
+    """Pass the source units to CMOR rather than labeling them as the table units."""
+    input_file, _, run_kwargs = cmip7_plev19_wind
+    with netCDF4.Dataset(input_file, 'r+') as ds:
+        ds['ucomp'].units = 'K'
+    assert cmor_run_subtool(**run_kwargs, brand='tavg-p19-hxy-air') == 1
+    outdir = Path(run_kwargs['outdir'])
+    assert not list(outdir.glob('CMIP/**/*.nc'))
+    assert any('cmor and user units are incompatible' in log.read_text(encoding='utf-8')
+               for log in (outdir / 'CMOR_tmp').rglob('*.log'))
+
+
+def test_explicit_brand_rejects_unknown_table_entry(cmip7_plev19_wind):
+    """Reject a variable/brand pair not declared by the selected MIP table."""
+    _, _, run_kwargs = cmip7_plev19_wind
+    with pytest.raises(ValueError, match='ua_tavg-p99-hxy-air.*not in the target MIP table'):
+        cmor_run_subtool(**run_kwargs, brand='tavg-p99-hxy-air')
+
+
+def test_explicit_brand_reports_missing_input_variable_files(cmip7_plev19_wind, caplog):
+    """Do not report a successful retry when only unrelated files are present."""
+    input_file, _, run_kwargs = cmip7_plev19_wind
+    input_file.rename(input_file.with_name('atmos_cmip.186901-186902.other.nc'))
+    assert cmor_run_subtool(**run_kwargs, brand='tavg-p19-hxy-air') == 1
+    assert "no input files for 'ucomp'" in caplog.text
+
+
+@pytest.mark.parametrize('mip_era', ['CMIP6', 'cmip6plus'])
+def test_explicit_brand_rejects_non_cmip7(cmip7_plev19_wind, tmp_path, mip_era):
+    """Explicit branding is unavailable in other MIP eras."""
+    _, _, run_kwargs = cmip7_plev19_wind
+    exp_config = tmp_path / 'experiment.json'
+    exp_config.write_text(json.dumps({'mip_era': mip_era}), encoding='utf-8')
+    run_kwargs['json_exp_config'] = str(exp_config)
+    with pytest.raises(ValueError, match='only supported for CMIP7'):
+        cmor_run_subtool(**run_kwargs, brand='tavg-p19-hxy-air')
+
+
 def test_fre_cmor_run_subtool_cmip7_scalar_wavelength_dimension(tmp_path):
     """A fixed wavelength in the input comment supplies the table's scalar lambda axis."""
     indir = tmp_path / 'indir'
