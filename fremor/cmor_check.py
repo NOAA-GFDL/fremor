@@ -123,7 +123,7 @@ from .cmor_constants import (
     STATIC_FREQ,
 )
 from .cmor_helpers import (cmip7_brands, component_input_path, find_ps_companion, get_json_file_data,
-                           get_vertical_dimension,  resolve_input_file_brand,
+                           get_vertical_dimension, resolve_input_file_brand, scalar_z_binding, scalar_z_coords,
                            resolve_named_ps_source, is_static_component, split_cmip7_name)
 from .cmor_reduce import parse_varlist_value
 from .cmor_finder import mip_entry_frequency
@@ -601,30 +601,11 @@ _INSPECTION_ERROR = object()
 
 
 def _scalar_vertical_token(dataset: Dataset, local_var: str, mip_vert_tokens: Sequence) -> Optional[str]:
-    """Detect a scalar (0-dim) Z-coordinate referenced via local_var's 'coordinates' attribute
-    (e.g. FRE pp output's generic 'height' coordinate for a 2m variable) -- the same case
-    cmor_mixer.py's own scalar-Z-coordinate detection (scalar_z_coords) handles at CMORization
-    time. Such a coordinate isn't named after its MIP-table token, so -- exactly like
-    cmor_mixer does via expected_mip_coord_dims -- the matching token is inferred from
-    `mip_vert_tokens` (the table's own declared dims) rather than the coordinate's own name.
-    Returns None if no scalar Z-coordinate is found, or none of mip_vert_tokens names a
-    recognized scalar-coordinate-style token."""
-    try:
-        coord_attr = dataset.variables[local_var].coordinates
-    except (KeyError, AttributeError):
+    """Return the scalar Z axis the writer would use, e.g. ``height2m`` for FRE ``height``."""
+    if local_var not in dataset.variables:
         return None
-    has_scalar_z = any(
-        coord_name in dataset.variables and
-        len(dataset.variables[coord_name].dimensions) == 0 and
-        getattr(dataset.variables[coord_name], 'axis', None) == 'Z'
-        for coord_name in coord_attr.split()
-    )
-    if not has_scalar_z:
-        return None
-    for token in mip_vert_tokens:
-        if token is not None and token in ACCEPTED_VERT_DIMS:
-            return token
-    return None
+    binding = scalar_z_binding(scalar_z_coords(dataset, local_var), mip_vert_tokens)
+    return binding[0] if binding else None
 
 
 def _input_vertical_token(nc_path: str, local_var: str,

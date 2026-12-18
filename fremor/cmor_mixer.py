@@ -52,8 +52,8 @@ from .cmor_helpers import ( from_ds_get_this, create_lev_bnds,
                             normalize_calendar, get_time_calendar_ds, is_time_point,
                             calendars_are_equivalent,
                             resolve_mip_era_table_resource, find_ps_companion, table_declares_ps,
-                            resolve_cmip7_brand, resolve_input_file_brand, scalar_z_coords,
-                            scalar_wavelength_axis, cmip7_brand_entry, split_cmip7_name, validate_cmip7_brand,
+                            resolve_cmip7_brand, resolve_input_file_brand, inspect_scalar_coordinates,
+                            scalar_z_binding, cmip7_brand_entry, split_cmip7_name, validate_cmip7_brand,
                             variable_grid_label, is_static_file,
                             conv_bronx_to_cmip7_freq )
 from .cmor_reduce import apply_reduce, parse_varlist_value
@@ -307,12 +307,7 @@ def rewrite_netcdf_file_var( mip_var_cfgs: dict = None,
     var_dim = len(var.shape)
     fre_logger.info('var_dim = %d, local_var = %s', var_dim, local_var)
 
-    # detect scalar coordinate variables (0-dimensional) with axis='Z'
-    # these are auxiliary coordinates like "height" referenced via the coordinates attribute
-    # and must be accounted for before brand matching, as MIP tables count them as dimensions
-    scalar_coords = scalar_z_coords(ds, local_var)
-    wavelength_axis = scalar_wavelength_axis(ds, local_var, target_var, mip_var_cfgs)
-    var_dim_with_scalars = var_dim + len(scalar_coords) + int(wavelength_axis is not None)
+    scalars = inspect_scalar_coordinates(ds, local_var, target_var, mip_var_cfgs)
 
     fre_logger.info('checking input netcdf file for oceangrid condition')
     uses_ocean_grid = check_dataset_for_ocean_grid(ds)
@@ -329,10 +324,10 @@ def rewrite_netcdf_file_var( mip_var_cfgs: dict = None,
         try:
             if brand is None:
                 var_brand = resolve_cmip7_brand(ds, local_var, target_var, mip_var_cfgs,
-                                                var_dim_with_scalars)
+                                                scalars.mip_rank(var_dim))
             else:
                 units = validate_cmip7_brand(ds, local_var, target_var, mip_var_cfgs,
-                                             var_dim_with_scalars, brand)
+                                             scalars.mip_rank(var_dim), brand)
                 var_brand = brand
                 fre_logger.info('using explicit CMIP7 brand %s for %s', brand, local_var)
         except ValueError as exc:
@@ -419,21 +414,13 @@ def rewrite_netcdf_file_var( mip_var_cfgs: dict = None,
         if vert_dim.lower() != 'landuse':
             lev_units = ds[vert_dim].units
 
-    # if no vertical dimension found in data but scalar Z-coordinates exist,
-    # identify the corresponding MIP axis name from expected dimensions
-    if vert_dim == 0 and scalar_coords and expected_mip_coord_dims is not None:
-        dims_to_check = (expected_mip_coord_dims.split()
-                         if isinstance(expected_mip_coord_dims, str)
-                         else expected_mip_coord_dims)
-        for dim_name in dims_to_check:
-            if dim_name.lower() in [d.lower() for d in ACCEPTED_VERT_DIMS]:
-                scalar_coord_name = list(scalar_coords.keys())[0]
-                vert_dim = dim_name
-                lev = ds.variables[scalar_coord_name]
-                lev_units = ds.variables[scalar_coord_name].units
-                fre_logger.info('scalar Z-coordinate %s mapped to MIP axis %s',
-                                scalar_coord_name, dim_name)
-                break
+    elif binding := scalar_z_binding(scalars.z_names, expected_mip_coord_dims or ()):
+        vert_dim, scalar_coord_name = binding
+        lev = ds.variables[scalar_coord_name]
+        lev_units = lev.units
+        fre_logger.info('scalar Z-coordinate %s mapped to MIP axis %s', scalar_coord_name, vert_dim)
+
+    scalars.check_fixed_axes(expected_mip_coord_dims or ())
 
     process_tripolar_data = all([uses_ocean_grid, lat is None, lon is None])
     xh, yh = None, None
@@ -715,11 +702,6 @@ def rewrite_netcdf_file_var( mip_var_cfgs: dict = None,
 
         fre_logger.info('DONE assigning cmor_z')
 
-    cmor_wavelength = None
-    if wavelength_axis is not None:
-        wavelength_dim, wavelength_value = wavelength_axis
-        cmor_wavelength = cmor.axis(wavelength_dim, coord_vals=[wavelength_value], units='nm')
-
     axes = []
     if cmor_time is not None:
         fre_logger.info('appending cmor_time to axes list...')
@@ -731,10 +713,8 @@ def rewrite_netcdf_file_var( mip_var_cfgs: dict = None,
         axes.append(cmor_z)
         fre_logger.info('axes now = %s', axes)
 
-    if cmor_wavelength is not None:
-        fre_logger.info('appending cmor_wavelength to axes list...')
-        axes.append(cmor_wavelength)
-        fre_logger.info('axes now = %s', axes)
+    for axis in scalars.fixed_axes:
+        axes.append(cmor.axis(axis.name, coord_vals=[axis.value], units=axis.units))
 
     if process_tripolar_data:
         axes.append(cmor_grid)

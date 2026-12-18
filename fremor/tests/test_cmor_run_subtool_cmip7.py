@@ -624,11 +624,8 @@ def test_explicit_brand_rejects_non_cmip7(cmip7_plev19_wind, tmp_path, mip_era):
         cmor_run_subtool(**run_kwargs, brand='tavg-p19-hxy-air')
 
 
-def test_fre_cmor_run_subtool_cmip7_scalar_wavelength_dimension(tmp_path):
-    """A fixed wavelength in the input comment supplies the table's scalar lambda axis."""
-    indir = tmp_path / 'indir'
-    indir.mkdir()
-    input_file = indir / 'aerosol.186901-186912.od550dust.nc'
+def _write_dust_input(input_file):
+    """Write a monthly lat-lon aerosol field with its wavelength supplied by a FRE comment."""
     units = 'days since 1850-01-01 00:00:00'
     bounds = []
     midpoints = []
@@ -683,14 +680,36 @@ def test_fre_cmor_run_subtool_cmip7_scalar_wavelength_dimension(tmp_path):
         aerosol[:] = 0.1
         ds.external_variables = 'area'
 
+
+@pytest.mark.parametrize('reduce', [None, 'zonal_mean'])
+def test_fre_cmor_run_subtool_cmip7_scalar_wavelength_dimension(tmp_path, reduce):
+    """Preview and write agree on the brand and keep the wavelength even if longitude is reduced."""
+    indir = tmp_path / 'indir'
+    indir.mkdir()
+    input_file = indir / 'aerosol.186901-186912.od550dust.nc'
+    _write_dust_input(input_file)
+    table_path = Path(CMIP7_TABLE_REPO_PATH) / 'tables' / 'CMIP7_aerosol.json'
+    table = json.loads(table_path.read_text(encoding='utf-8'))
+    if reduce:
+        # The published table only has the gridded entry. Add a zonal counterpart in a private copy.
+        original = table['variable_entry']['od550dust_tavg-u-hxy-u']
+        table['variable_entry']['od550dust_tavg-u-hy-u'] = {
+            **original, 'dimensions': [dim for dim in original['dimensions'] if dim != 'longitude']}
+        shutil.copytree(table_path.parent, tmp_path / 'tables')
+        (tmp_path / 'tables-cvs').symlink_to((table_path.parent.parent / 'tables-cvs').resolve())
+        table_path = tmp_path / 'tables' / table_path.name
+        table_path.write_text(json.dumps(table), encoding='utf-8')
+    prefix = cmor_mixer.expected_output_prefix(str(input_file), 'od550dust', 'od550dust',
+                                               table, str(table_path), 'CMIP7', reduce)
+    assert prefix == ('od550dust_tavg-u-hy-u_' if reduce else 'od550dust_tavg-u-hxy-u_')
     varlist = tmp_path / 'varlist.json'
-    varlist.write_text(json.dumps({'od550dust': 'od550dust'}), encoding='utf-8')
+    varlist.write_text(json.dumps({'od550dust': {'name': 'od550dust', 'reduce': reduce}}), encoding='utf-8')
     outdir = tmp_path / 'outdir'
 
     result = cmor_run_subtool(
         indir=str(indir),
         json_var_list=str(varlist),
-        json_table_config=f'{CMIP7_TABLE_REPO_PATH}/tables/CMIP7_aerosol.json',
+        json_table_config=str(table_path),
         json_exp_config=CMIP7_EXP_CONFIG,
         outdir=str(outdir),
         run_one_mode=True,
@@ -705,12 +724,14 @@ def test_fre_cmor_run_subtool_cmip7_scalar_wavelength_dimension(tmp_path):
 
     assert result == 0
     outputs = [path for path in outdir.rglob('*.nc') if path.name.startswith('od550dust_')]
-    assert len(outputs) == 1
+    assert len(outputs) == 1 and outputs[0].name.startswith(prefix)
     with netCDF4.Dataset(outputs[0]) as ds_out:
         assert 'wavelength' in ds_out.variables
         assert ds_out.variables['wavelength'].ndim == 0
         assert np.isclose(ds_out.variables['wavelength'].getValue(), 550.0)
+        assert ds_out.variables['wavelength'].units == 'nm'
         assert ds_out.variables['od550dust'].coordinates == 'wavelength'
+        assert ('lon' in ds_out.variables['od550dust'].dimensions) == (reduce is None)
 
 
 @pytest.mark.parametrize('cell_methods,has_bounds', [

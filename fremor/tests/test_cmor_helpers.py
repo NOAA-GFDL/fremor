@@ -1042,6 +1042,12 @@ def test_resolve_input_file_brand_counts_comment_wavelength_as_scalar_axis(tmp_p
     assert resolve_input_file_brand(input_file, 'od550dust', 'od550dust', mip) == \
         'tavg-u-hxy-u'
 
+    # Rank alone could select the 440 nm entry; never borrow the other brand's 550 nm axis.
+    mip['variable_entry']['od550dust_tavg-u-hxy-u']['dimensions'].remove('longitude')
+    mip['variable_entry']['od550dust_tavg-u-hxy-s']['dimensions'].append('lambda440nm')
+    with pytest.raises(ValueError, match='lambda550nm.*not in the selected table dimensions'):
+        resolve_input_file_brand(input_file, 'od550dust', 'od550dust', mip)
+
 
 def test_resolve_mip_era_table_resource_generic_missing_message(tmp_path):
     ''' missing non-CMIP6Plus resources explain the incomplete table set '''

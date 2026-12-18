@@ -60,18 +60,19 @@ import glob
 import json
 import logging
 import os
+from dataclasses import dataclass
 from pathlib import Path
 import re
 import shutil
 import tempfile
-from typing import Optional, List, Tuple, Union
+from typing import Collection, Optional, List, Sequence, Tuple, Union
 
 import numpy as np
 from netCDF4 import Dataset, Variable
 
 from .cmor_reduce import REDUCE_METHODS
 
-from .cmor_constants import ( ARCHIVE_GOLD_DATA_DIR, CMIP7_GOLD_OCEAN_FILE_STUB, # CMIP6_GOLD_OCEAN_FILE_STUB,
+from .cmor_constants import ( ACCEPTED_VERT_DIMS, ARCHIVE_GOLD_DATA_DIR, CMIP7_GOLD_OCEAN_FILE_STUB,
                               CMIP6_HORIZONTAL_DIMS, CMIP7_ICE_SHEET_AREA_LABELS,
                               CMIP7_MEAN_GRID_LABELS, INPUT_TO_MIP_VERT_DIM,
                               MIP_ERA_RESOURCES, MIP_ERA_RESOURCE_FALLBACKS,
@@ -1281,6 +1282,50 @@ def scalar_wavelength_axis(ds: Dataset, local_var: str, target_var: str,
     return None
 
 
+def scalar_z_binding(z_names: Collection[str],
+                     mip_dims: Union[str, Sequence[Optional[str]]]) -> Optional[tuple[str, str]]:
+    """Bind the first supplied scalar Z coordinate to a declared vertical axis (MIP name, input name)."""
+    if not z_names:
+        return None
+    for dim in mip_dims.split() if isinstance(mip_dims, str) else mip_dims:
+        if dim and dim.lower() in ACCEPTED_VERT_DIMS:
+            return dim, next(iter(z_names))
+    return None
+
+
+@dataclass(frozen=True)
+class FixedScalarAxis:
+    """An extra CMOR axis whose single value comes from input metadata."""
+    name: str
+    value: float
+    units: str
+
+
+@dataclass(frozen=True)
+class ScalarCoordinates:
+    """Input-supplied scalars only; an omitted fixed height is supplied by CMOR, not by us."""
+    z_names: tuple[str, ...]
+    fixed_axes: tuple[FixedScalarAxis, ...]
+
+    def mip_rank(self, array_rank: int, *, pending_reduce: Optional[str] = None) -> int:
+        """Preview a pending reduction on the source header; the writer sees the reduced array."""
+        return array_rank - REDUCE_METHODS.get(pending_reduce, 0) + len(self.z_names) + len(self.fixed_axes)
+
+    def check_fixed_axes(self, mip_dims: Union[str, Sequence[str]]) -> None:
+        """Do not register an axis taken from a different brand of the same target."""
+        dims = mip_dims.split() if isinstance(mip_dims, str) else mip_dims
+        for axis in self.fixed_axes:
+            if axis.name not in dims:
+                raise ValueError(f'input scalar axis {axis.name!r} is not in the selected table dimensions {dims}')
+
+
+def inspect_scalar_coordinates(ds: Dataset, local_var: str, target_var: str, mip_var_cfgs: dict) -> ScalarCoordinates:
+    """Describe scalar axes for rank matching and writing without reading coordinate or field data."""
+    wavelength = scalar_wavelength_axis(ds, local_var, target_var, mip_var_cfgs)
+    fixed_axes = () if wavelength is None else (FixedScalarAxis(*wavelength, units='nm'),)
+    return ScalarCoordinates(tuple(scalar_z_coords(ds, local_var)), fixed_axes)
+
+
 def _cmip7_brand_expected_rank(ds: Dataset, local_var: str, mip_dims: list) -> int:
     """Count MIP dimensions, excluding fixed heights that CMOR can supply."""
     fixed_heights = sum(bool(re.fullmatch(r'height\d+m', dim)) for dim in mip_dims)
@@ -1433,12 +1478,12 @@ def resolve_input_file_brand(input_file: Union[str, Path], local_var: str, targe
     if len(brands) == 1:
         return brands[0]
     with Dataset(input_file, 'r') as ds:
-        var_dim = (
-            ds.variables[local_var].ndim + len(scalar_z_coords(ds, local_var)) +
-            int(scalar_wavelength_axis(ds, local_var, target_var, mip_var_cfgs) is not None) -
-            REDUCE_METHODS.get(reduce, 0)
-        )
-        return resolve_cmip7_brand(ds, local_var, target_var, mip_var_cfgs, var_dim)
+        scalars = inspect_scalar_coordinates(ds, local_var, target_var, mip_var_cfgs)
+        var_dim = scalars.mip_rank(ds.variables[local_var].ndim, pending_reduce=reduce)
+        brand = resolve_cmip7_brand(ds, local_var, target_var, mip_var_cfgs, var_dim)
+        if scalars.fixed_axes:
+            scalars.check_fixed_axes(cmip7_brand_entry(mip_var_cfgs, target_var, brand)['dimensions'])
+        return brand
 
 
 def variable_grid_label(mip_era: str, variable_key: str, variable_entry: dict,
