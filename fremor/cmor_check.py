@@ -124,7 +124,7 @@ from .cmor_constants import (
 )
 from .cmor_helpers import (cmip7_brands, component_input_path, find_ps_companion, get_json_file_data,
                            get_vertical_dimension,  resolve_input_file_brand,
-                           resolve_named_ps_source, is_static_component)
+                           resolve_named_ps_source, is_static_component, split_cmip7_name)
 from .cmor_reduce import parse_varlist_value
 from .cmor_finder import mip_entry_frequency
 from .cmor_stage import _year_bound
@@ -137,33 +137,6 @@ fre_logger = logging.getLogger(__name__)
 # canonical MIP-table-only hybrid-sigma names that INPUT_TO_MIP_VERT_DIM maps input dims onto.
 KNOWN_MIP_VERTICAL_TOKENS = set(ACCEPTED_VERT_DIMS) | {'alevel', 'alevhalf', 'olevel', 'olevhalf'}
 MIP_RANGE_FIELDS = ('valid_min', 'valid_max', 'ok_min_mean_abs', 'ok_max_mean_abs')
-
-def _reference_vars_for_table(table_path: str, mip_era: str, fixed_only: bool = False) -> set:
-    """
-    Get the set of variable names a MIP table actually requires, straight
-    from its ``variable_entry`` keys.
-
-    :param table_path: path to a MIP table JSON file, e.g. ``CMIP6_Amon.json``
-    :type table_path: str
-    :param mip_era: MIP era string, e.g. 'cmip6' or 'cmip7'
-    :type mip_era: str
-    :param fixed_only: only count the table's fixed (time-invariant, fx) entries -- all a static
-        table target can map from its components' static files, e.g. a CMIP7 realm table's ``ti``
-        brands.
-    :type fixed_only: bool
-    :return: set of variable names required by this table
-    :rtype: set
-    """
-    data = get_json_file_data(table_path)
-    variable_entry = data.get('variable_entry', {})
-    if fixed_only:
-        variable_entry = {key: entry for key, entry in variable_entry.items()
-                          if mip_entry_frequency(entry)['sampling'] == 'fixed'}
-    if mip_era.lower() == 'cmip7':
-        # cmip7 tables key on branded variable names, e.g. "tas_tavg-h2m-hxy-u"
-        return {key.split('_')[0] for key in variable_entry.keys()}
-    return set(variable_entry.keys())
-
 
 def _select_table_names(table_names: Sequence[str], table_patterns: Sequence[str]) -> list:
     """
@@ -572,9 +545,9 @@ def _matching_variable_keys(variable_entry: dict, var: str, mip_era: str) -> lis
     have multiple brands, each keyed as ``{var}_{brand}``, so every matching brand key is
     returned -- unless `var` is itself one of those branded keys, which matches just itself."""
     if mip_era.lower() == 'cmip7':
-        if '_' in var:
-            return [var] if var in variable_entry else []
-        return [key for key in variable_entry if key.split('_')[0] == var]
+        if var in variable_entry:
+            return [var]
+        return [key for key in variable_entry if split_cmip7_name(key)[0] == var]
     return [var] if var in variable_entry else []
 
 
@@ -988,7 +961,7 @@ def _range_finding(bounds: dict, files: list, dmls_bin: Optional[str] = None,
     }
 
 
-def _build_files_report(table_data: Optional[dict], mip_era: str,
+def _build_files_report(table_data: dict, mip_era: str,
                         table_target: dict, pp_dir: str, one_to_one_mapped: dict,
                         check_staging: bool, check_dims: bool, check_output: bool = False,
                         check_attrs: bool = False, check_range: bool = False,
@@ -996,7 +969,8 @@ def _build_files_report(table_data: Optional[dict], mip_era: str,
                         start: Optional[int] = None, stop: Optional[int] = None,
                         ps_fallback: Optional[dict] = None,
                         grid_check: Optional[dict] = None,
-                        multi_brand_mapped: Optional[dict] = None) -> dict:
+                        multi_brand_mapped: Optional[dict] = None,
+                        explicit_brands: Optional[dict] = None) -> dict:
     """Per one-to-one-mapped variable, and per source of a CMIP7 multi-brand variable
     (`multi_brand_mapped`, see ``_split_multi_brand``) keyed by its branded name, so its MIP
     table lookups only see that brand's entry: staging status, vertical-dim consistency, units/
@@ -1020,7 +994,10 @@ def _build_files_report(table_data: Optional[dict], mip_era: str,
         if ps_indir is not None:
             ps_source = {'indir': str(ps_indir), 'local_var': ps_key}
 
-    targets = dict(one_to_one_mapped)
+    targets = {}
+    for var, source in one_to_one_mapped.items():
+        brand = (explicit_brands or {}).get(source)
+        targets[f'{var}_{brand}' if brand is not None else var] = source
     for var, sources in (multi_brand_mapped or {}).items():
         targets.update({f'{var}_{brand}': (comp, key) for comp, key, brand in sources})
 
@@ -1047,11 +1024,11 @@ def _build_files_report(table_data: Optional[dict], mip_era: str,
             else:
                 var_entry['coverage'] = _time_coverage(files, start, stop)
         if check_dims:
-            mip_vert_tokens = _mip_variable_vertical_tokens(table_data or {}, var, mip_era)
+            mip_vert_tokens = _mip_variable_vertical_tokens(table_data, var, mip_era)
             var_entry['dims'] = _vertical_dim_finding(mip_vert_tokens, files, ps_source, ps_fallback,
                                                       local_var=gfdl_key)
             if grid_check is not None and files and \
-                    _mip_variable_is_lat_lon(table_data or {}, var, mip_era):
+                    _mip_variable_is_lat_lon(table_data, var, mip_era):
                 var_entry['grid'] = grid_finding(str(files[0]), gfdl_key,
                                                  grid_check['grid_label'], grid_check['spec'])
         if check_output:
@@ -1059,12 +1036,12 @@ def _build_files_report(table_data: Optional[dict], mip_era: str,
             output_files = _matching_output_files(output_files_index, prefixes, start, stop)
             var_entry['output'] = _output_status(output_files)
         if check_attrs:
-            mip_units = _mip_variable_field_values(table_data or {}, var, mip_era, 'units')
+            mip_units = _mip_variable_field_values(table_data, var, mip_era, 'units')
             mip_cell_methods = _mip_variable_field_values(
-                table_data or {}, var, mip_era, 'cell_methods')
+                table_data, var, mip_era, 'cell_methods')
             var_entry['attrs'] = _attrs_finding(mip_units, mip_cell_methods, files, local_var=gfdl_key)
         if check_range:
-            bounds = _mip_variable_range_bounds(table_data or {}, var, mip_era)
+            bounds = _mip_variable_range_bounds(table_data, var, mip_era)
             var_entry['range'] = _range_finding(bounds, files, dmls_bin, local_var=gfdl_key)
         files_report[var] = var_entry
 
@@ -1112,8 +1089,9 @@ def _source_brand(table_data: dict, var: str, source: tuple, reduce: Optional[st
 
 
 def _split_multi_brand(multiply_mapped: dict, table_data: dict, reduce_by_source: dict,
-                       pp_dir: str, table_target: dict, start: Optional[int],
-                       stop: Optional[int], dmls_bin: Optional[str], brand_cache: dict) -> tuple:
+                       pp_dir: Optional[str], table_target: Optional[dict], start: Optional[int],
+                       stop: Optional[int], dmls_bin: Optional[str], brand_cache: dict,
+                       explicit_brands: dict) -> tuple:
     """Move each CMIP7 variable in `multiply_mapped` whose sources all resolve to different
     brands (see ``_source_brand``) out of it, in place. Returns ({var: [(component, key,
     brand), ...]} for those, {var: [brand or None, ...]} for the remaining variables with at
@@ -1121,8 +1099,11 @@ def _split_multi_brand(multiply_mapped: dict, table_data: dict, reduce_by_source
     multi_brand_mapped, multiply_mapped_brands = {}, {}
     for var, entries in list(multiply_mapped.items()):
         brands = [
-            _source_brand(table_data, var, source, reduce_by_source.get(source), pp_dir,
-                          table_target, start, stop, dmls_bin, brand_cache)
+            explicit_brands.get(source) or (
+                _source_brand(table_data, var, source, reduce_by_source.get(source), pp_dir,
+                              table_target, start, stop, dmls_bin, brand_cache)
+                if pp_dir is not None and table_target is not None else None
+            )
             for source in entries
         ]
         if None not in brands and len(set(brands)) == len(brands):
@@ -1159,10 +1140,18 @@ def _build_table_report(table_path: str, mip_era: str, varlists_by_table: dict,
     table_name = Path(table_path).stem.split('.')[0].split('_')[1]
     if fixed_only is None:
         fixed_only = (table_target or {}).get('freq') == STATIC_FREQ
-    reference_vars = _reference_vars_for_table(table_path, mip_era, fixed_only=fixed_only)
+    table_data = get_json_file_data(table_path)
+    reference_entries = table_data.get('variable_entry', {})
+    if fixed_only:
+        reference_entries = {key: entry for key, entry in reference_entries.items()
+                             if mip_entry_frequency(entry)['sampling'] == 'fixed'}
+    is_cmip7 = mip_era.lower() == 'cmip7'
+    reference_vars = ({split_cmip7_name(key)[0] for key in reference_entries}
+                      if is_cmip7 else set(reference_entries))
 
     mapped = defaultdict(list)  # cmip_var -> [(component, gfdl_diag_key), ...]
     reduce_by_source = {}  # (component, gfdl_diag_key) -> reduce method, see cmor_reduce
+    explicit_brands = {}  # (component, gfdl_diag_key) -> selected CMIP7 brand
     invalid_entries = []  # values that are neither a name nor a valid {name, reduce} object
     for component, _fname, data in varlists_by_table.get(table_name, []):
         for gfdl_key, value in data.items():
@@ -1173,6 +1162,10 @@ def _build_table_report(table_path: str, mip_era: str, varlists_by_table: dict,
                                         'error': str(exc)})
                 continue
             if cmip_var:
+                if is_cmip7 and cmip_var in reference_entries:
+                    cmip_var, brand = split_cmip7_name(cmip_var)
+                    if brand is not None:
+                        explicit_brands[(component, gfdl_key)] = brand
                 mapped[cmip_var].append((component, gfdl_key))
                 if reduce is not None:
                     reduce_by_source[(component, gfdl_key)] = reduce
@@ -1182,11 +1175,11 @@ def _build_table_report(table_path: str, mip_era: str, varlists_by_table: dict,
         var: sorted(entries) for var, entries in mapped.items() if len(entries) > 1
     }
     multi_brand_mapped, multiply_mapped_brands = {}, {}
-    if mip_era.lower() == 'cmip7' and multiply_mapped and pp_dir is not None \
-            and table_target is not None:
+    if is_cmip7 and multiply_mapped and (explicit_brands or
+                                         (pp_dir is not None and table_target is not None)):
         multi_brand_mapped, multiply_mapped_brands = _split_multi_brand(
-            multiply_mapped, get_json_file_data(table_path), reduce_by_source, pp_dir,
-            table_target, start, stop, dmls_bin, {} if brand_cache is None else brand_cache)
+            multiply_mapped, table_data, reduce_by_source, pp_dir, table_target, start, stop,
+            dmls_bin, {} if brand_cache is None else brand_cache, explicit_brands)
 
     unknown_mapped = sorted(set(mapped) - reference_vars)
     one_to_one_mapped = {
@@ -1221,13 +1214,11 @@ def _build_table_report(table_path: str, mip_era: str, varlists_by_table: dict,
         check_staging or check_dims or check_output or check_attrs or check_range
     )
     if any_files_check and pp_dir is not None and table_target is not None:
-        needs_table_data = check_dims or check_output or check_attrs or check_range
-        table_data = get_json_file_data(table_path) if needs_table_data else None
         report_entry['files'] = _build_files_report(
             table_data, mip_era, table_target, pp_dir, one_to_one_mapped,
             check_staging, check_dims, check_output, check_attrs, check_range,
             output_files_index, dmls_bin, start, stop, ps_fallback, grid_check,
-            multi_brand_mapped=multi_brand_mapped
+            multi_brand_mapped=multi_brand_mapped, explicit_brands=explicit_brands
         )
 
     return report_entry

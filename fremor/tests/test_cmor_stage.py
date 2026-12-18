@@ -78,6 +78,19 @@ def test_collect_stage_files_uses_mappings_bounds_and_ps(tmp_path, mip_era):
     ])
 
 
+def test_collect_stage_files_matches_exact_branded_targets(tmp_path):
+    """Stage mappings for declared brands, not for other brands of the same variable."""
+    yamlfile, input_dir = _stage_case(tmp_path, mip_era='CMIP7')
+    (tmp_path / 'varlist.json').write_text(json.dumps({
+        'temp': 'tas_tavg-u-hxy-u',
+        'unused': 'tas_tpt-u-hxy-u',
+    }), encoding='utf-8')
+    assert collect_stage_files(str(yamlfile)) == sorted([
+        str((input_dir / 'atmos.199501-199912.temp.nc').resolve()),
+        str((input_dir / 'atmos.199501-199912.ps.nc').resolve()),
+    ])
+
+
 def test_collect_stage_files_uses_each_component_frequency(tmp_path):
     """A mixed-frequency table target stages files from each component's own directory."""
     yamlfile, monthly_dir = _stage_case(tmp_path, mip_era='CMIP7')

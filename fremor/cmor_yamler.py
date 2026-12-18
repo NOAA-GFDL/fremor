@@ -31,7 +31,7 @@ from .cmor_mixer import cmor_run_subtool
 from .cmor_reduce import varlist_target
 from .cmor_helpers import ( check_path_existence, component_input_path, is_static_component,
                             get_bronx_freq_from_mip_table, get_json_file_data,
-                            table_declares_ps, resolve_named_ps_source )
+                            table_declares_ps, resolve_named_ps_source, cmip7_brands )
 
 fre_logger = logging.getLogger(__name__)
 
@@ -80,6 +80,7 @@ def _find_table_ps_source(json_mip_table_config: str, table_components_list: lis
     if not table_declares_ps(mip_var_cfgs):
         return None, None
 
+    ps_targets = {'ps', *(f'ps_{brand}' for brand in cmip7_brands(mip_var_cfgs, 'ps'))}
     ps_mappings = []
     for targ_comp_config in table_components_list:
         try:
@@ -90,7 +91,7 @@ def _find_table_ps_source(json_mip_table_config: str, table_components_list: lis
                                targ_comp_config['variable_list'])
             continue
         for local_var, value in var_list.items():
-            if varlist_target(value) == 'ps':
+            if varlist_target(value) in ps_targets:
                 ps_mappings.append((targ_comp_config, local_var))
 
     if not ps_mappings:

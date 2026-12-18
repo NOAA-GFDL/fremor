@@ -257,6 +257,39 @@ Optional but recommended:
 * ``--stop``: Stop year (``YYYY`` format)
 * ``--calendar``: Calendar type (e.g., ``julian``, ``noleap``, ``360_day``)
 
+Retrying One CMIP7 Variable With a Known Brand
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+If the postprocessed data is correct but lacks the area qualifier needed for automatic
+brand selection, use ``fremor run`` with ``--opt-var-name`` and ``--brand``. For example,
+monthly ``ua`` on ``plev19`` may have ``time: mean`` without ``where air``:
+
+.. code-block:: bash
+
+   fremor run -d /path/to/monthly/atmos_cmip/ -r /path/to/CMIP7_atmos.json \
+       -p /path/to/experiment_config.json -o /path/to/cmor/output \
+       --freq monthly --opt-var-name ua --brand tavg-p19-hxy-air
+
+Use the input, output and grid settings from the original CMOR run (``fremor -v yaml
+--dry-run`` prints the relevant command). If the local name differs from the table name,
+pass the same ``--varlist`` and use the local name for ``--opt-var-name``. Use
+``--start`` and ``--stop`` to limit the retry to particular years.
+
+You can also write ``--opt-var-name ua_tavg-p19-hxy-air`` instead of passing
+``--brand`` separately. With ``--varlist`` the part before the last underscore is
+the local input name: for a mapping from ``wind_u`` to ``ua``, use
+``--opt-var-name wind_u_tavg-p19-hxy-air``.
+
+To keep the explicit selection in the variable list for both single-variable and
+bulk runs, write ``{"wind_u": "ua_tavg-p19-hxy-air"}``. A mapping with a reduction
+can also put the branded target in its ``name`` field. Other entries still select
+their brands automatically unless they specify their own. If the command line
+and variable list both specify a brand for a variable, they must agree.
+
+Only select a brand you know describes the data. This does not regrid, interpolate
+pressure levels, or apply a mask. The original NetCDF files are unchanged; the selected
+table entry supplies the CMOR output metadata.
+
 Bulk CMORization Over Many Tables and Directories
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

@@ -309,7 +309,7 @@ def table_declares_ps(mip_var_cfgs: dict) -> bool:
     :return: True if the table has a ``ps`` entry (CMIP6/CMIP6Plus) or a branded ``ps_*`` entry (CMIP7).
     :rtype: bool
     """
-    return any(var == 'ps' or var.startswith('ps_')
+    return any(split_cmip7_name(var)[0] == 'ps'
                for var in (mip_var_cfgs or {}).get('variable_entry', {}))
 
 
@@ -1080,13 +1080,21 @@ def _brand_cell_method_mismatch_reason(brand: str,
 
     if not check_mask:
         return None
+    return _brand_mask_mismatch_reason(brand, cell_methods)
 
+
+def _brand_mask_mismatch_reason(brand: str, cell_methods: str,
+                                allow_missing: bool = False) -> Optional[str]:
+    """Check the brand's masking suffix against CF cell methods."""
+    normalized_methods = cell_methods.lower()
     brand_mask = brand.rsplit('-', maxsplit=1)[-1]
     where_masks = set(re.findall(r'\bwhere\s+([a-z][a-z0-9_]*)\b', normalized_methods))
     lsi_mean = re.search(
-        r'\barea:\s*mean\s*\(\s*over\s+land\s+and\s+sea\s+ice\s*\)',
+        r'\barea\s*:\s*mean\s*\(\s*over\s+land\s+and\s+sea\s+ice\s*\)',
         normalized_methods,
     ) is not None
+    if allow_missing and not where_masks and not lsi_mean:
+        return None
 
     if brand_mask == 'u':
         matches_mask = not where_masks and not lsi_mean
@@ -1259,7 +1267,7 @@ def scalar_wavelength_axis(ds: Dataset, local_var: str, target_var: str,
 
     value = float(wavelength.group(1))
     for mip_var, entry in mip_var_cfgs['variable_entry'].items():
-        if mip_var != target_var and not mip_var.startswith(f'{target_var}_'):
+        if target_var not in (mip_var, split_cmip7_name(mip_var)[0]):
             continue
         dimensions = entry.get('dimensions', [])
         if isinstance(dimensions, str):
@@ -1271,6 +1279,82 @@ def scalar_wavelength_axis(ds: Dataset, local_var: str, target_var: str,
             if table_wavelength and float(table_wavelength.group(1)) == value:
                 return dimension, value
     return None
+
+
+def _cmip7_brand_expected_rank(ds: Dataset, local_var: str, mip_dims: list) -> int:
+    """Count MIP dimensions, excluding fixed heights that CMOR can supply."""
+    fixed_heights = sum(bool(re.fullmatch(r'height\d+m', dim)) for dim in mip_dims)
+    if fixed_heights and (scalar_z_coords(ds, local_var) or get_vertical_dimension(ds, local_var) != 0):
+        fixed_heights = 0
+    return len(mip_dims) - fixed_heights
+
+
+def split_cmip7_name(name: str) -> tuple[str, Optional[str]]:
+    """Split a CMIP7 table key at its last underscore, preserving underscores in the variable."""
+    variable, _, brand = name.rpartition('_')
+    return (variable, brand) if variable and brand else (name, None)
+
+
+def cmip7_brand_entry(mip_var_cfgs: dict, target_var: str, brand: str) -> dict:
+    """Look up an explicitly selected variable/brand pair in the target table."""
+    key = f'{target_var}_{brand}'
+    try:
+        return mip_var_cfgs['variable_entry'][key]
+    except KeyError as exc:
+        raise ValueError(f'CMIP7 variable {key!r} is not in the target MIP table') from exc
+
+
+def _explicit_brand_time_mismatch_reason(mip_dims: list, has_time: bool,
+                                          has_time_bnds: bool, cell_methods: str,
+                                          table_methods: str) -> Optional[str]:
+    """Check time axes and compare temporal methods without comparing area qualifiers."""
+    if has_time and not any(dim.startswith('time') for dim in mip_dims):
+        return 'input has a time dimension but the table entry is time-invariant'
+    reason = _brand_time_mismatch_reason(
+        mip_dims, has_time, has_time_bnds and not is_time_point(cell_methods))
+    if reason or not has_time:
+        return reason
+    time_methods = r'\btime\s*:\s*([a-z_]+(?: (?:within|over) [a-z_]+)?)\b'
+    expected = re.findall(time_methods, ' '.join(table_methods.lower().split()))
+    actual = re.findall(time_methods, ' '.join(cell_methods.lower().split()))
+    if expected and actual != expected:
+        return f'temporal cell methods {actual} do not match the table methods {expected}'
+    return None
+
+
+def validate_cmip7_brand(ds: Dataset, local_var: str, target_var: str,
+                         mip_var_cfgs: dict, var_dim_with_scalars: int, brand: str) -> str:
+    """Check an explicit brand, returning the input units for CMOR's unit validation."""
+    entry = cmip7_brand_entry(mip_var_cfgs, target_var, brand)
+    mip_dims = entry['dimensions']
+    if isinstance(mip_dims, str):
+        mip_dims = mip_dims.split()
+    expected_rank = _cmip7_brand_expected_rank(ds, local_var, mip_dims)
+    error = f'{local_var!r} is incompatible with CMIP7 variable {target_var}_{brand}'
+    if var_dim_with_scalars != expected_rank:
+        raise ValueError(f'{error}: expected {expected_rank} dimensions, got {var_dim_with_scalars}')
+    vert_dim = get_vertical_dimension(ds, local_var)
+    if not _brand_has_expected_vertical_dimension(brand, mip_dims, vert_dim):
+        raise ValueError(f'{error}: input vertical dimension {vert_dim!r} does not match {mip_dims}')
+
+    cell_methods = getattr(ds[local_var], 'cell_methods', None)
+    if not isinstance(cell_methods, str) or not cell_methods.strip():
+        raise ValueError(f'{error}: input has no cell_methods value')
+    reason = _explicit_brand_time_mismatch_reason(
+        mip_dims, any(dim.startswith('time') for dim in ds[local_var].dimensions),
+        'time_bnds' in ds.variables, cell_methods, entry.get('cell_methods', ''))
+    reason = reason or _brand_mask_mismatch_reason(brand, cell_methods, allow_missing=True)
+    if reason:
+        raise ValueError(f'{error}: {reason}')
+
+    standard_name = getattr(ds[local_var], 'standard_name', None)
+    if standard_name and entry.get('standard_name') and standard_name != entry['standard_name']:
+        raise ValueError(f"{error}: standard_name {standard_name!r} does not match {entry['standard_name']!r}")
+
+    units = getattr(ds[local_var], 'units', None)
+    if not isinstance(units, str) or not units.strip():
+        raise ValueError(f'{error}: input has no units value')
+    return units
 
 
 def resolve_cmip7_brand(ds: Dataset, local_var: str, target_var: str,
@@ -1295,16 +1379,14 @@ def resolve_cmip7_brand(ds: Dataset, local_var: str, target_var: str,
 
     brands = []
     for mip_var, entry in mip_var_cfgs['variable_entry'].items():
-        if target_var != mip_var.split('_')[0]:
+        mip_target, brand = split_cmip7_name(mip_var)
+        if mip_target != target_var or brand is None:
             continue
         mip_dims = entry['dimensions']
-        # CMOR supplies fixed-height scalar coordinates omitted by FRE files.
-        fixed_heights = sum(bool(re.fullmatch(r'height\d+m', dim)) for dim in mip_dims)
-        if fixed_heights and (scalar_z_coords(ds, local_var) or
-                              get_vertical_dimension(ds, local_var) != 0):
-            fixed_heights = 0
-        if var_dim_with_scalars == len(mip_dims) - fixed_heights:
-            brands.append(mip_var.split('_')[1])
+        if isinstance(mip_dims, str):
+            mip_dims = mip_dims.split()
+        if var_dim_with_scalars == _cmip7_brand_expected_rank(ds, local_var, mip_dims):
+            brands.append(brand)
 
     if len(brands) == 0:
         raise ValueError(f'no {target_var} brand in the table has the {var_dim_with_scalars} '
@@ -1330,8 +1412,8 @@ def resolve_cmip7_brand(ds: Dataset, local_var: str, target_var: str,
 def cmip7_brands(mip_var_cfgs: dict, target_var: str) -> list:
     """The brands of bare variable name ``target_var`` in a CMIP7 MIP table, e.g.
     ``['tavg-h2m-hxy-u', 'tmax-h2m-hxy-u']`` for ``tas``."""
-    return [key.split('_', 1)[1] for key in mip_var_cfgs['variable_entry']
-            if key.split('_')[0] == target_var and '_' in key]
+    return [brand for name, brand in map(split_cmip7_name, mip_var_cfgs['variable_entry'])
+            if name == target_var and brand is not None]
 
 
 def resolve_input_file_brand(input_file: Union[str, Path], local_var: str, target_var: str,
@@ -1384,8 +1466,9 @@ def variable_grid_label(mip_era: str, variable_key: str, variable_entry: dict,
     :rtype: str
     """
     if mip_era.upper() == 'CMIP7':
-        brand = variable_key.split('_', 1)[1].split('-') if '_' in variable_key else []
-        if len(brand) == 4 and brand[2] == 'hm' and brand[3] not in CMIP7_ICE_SHEET_AREA_LABELS:
+        _, brand = split_cmip7_name(variable_key)
+        parts = brand.split('-') if brand else []
+        if len(parts) == 4 and parts[2] == 'hm' and parts[3] not in CMIP7_ICE_SHEET_AREA_LABELS:
             return CMIP7_MEAN_GRID_LABELS.get(region, grid_label)
         return grid_label
 

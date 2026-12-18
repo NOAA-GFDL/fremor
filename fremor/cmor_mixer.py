@@ -40,7 +40,7 @@ import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 import uuid
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Collection
 
 import cmor
 import numpy as np
@@ -53,7 +53,7 @@ from .cmor_helpers import ( from_ds_get_this, create_lev_bnds,
                             calendars_are_equivalent,
                             resolve_mip_era_table_resource, find_ps_companion, table_declares_ps,
                             resolve_cmip7_brand, resolve_input_file_brand, scalar_z_coords,
-                            scalar_wavelength_axis,
+                            scalar_wavelength_axis, cmip7_brand_entry, split_cmip7_name, validate_cmip7_brand,
                             variable_grid_label, is_static_file,
                             conv_bronx_to_cmip7_freq )
 from .cmor_reduce import apply_reduce, parse_varlist_value
@@ -134,14 +134,14 @@ def _iso_daterange_years(iso_daterange: str) -> Optional[tuple]:
 
 def expected_output_prefix(input_file: str, local_var: str, target_var: str,
                            mip_var_cfgs: dict, json_table_config: str,
-                           mip_era: str, reduce: Optional[str] = None) -> Optional[str]:
+                           mip_era: str, reduce: Optional[str] = None,
+                           brand: Optional[str] = None) -> Optional[str]:
     """
     The filename prefix CMOR gives ``target_var``'s output: ``<variable_id>_<table>_``
     (CMIP6/CMIP6Plus, e.g. ``tas_Amon_``) or ``<variable_id>_<brand>_`` (CMIP7, e.g.
     ``tas_tavg-h2m-hxy-u_``). A CMIP7 variable with several brands in the table (e.g. tas's
-    time-mean, max and min) needs the brand the input data would get, so only then is the
-    input file's header opened, to pick it the same way the CMORization does -- counting the
-    dimensions left after the variable list's ``reduce`` method, if any.
+    time-mean, max and min) needs the brand the input data would get. Unless a brand was
+    explicitly selected, the input file's header is used to resolve it as in CMORization.
 
     :return: The prefix, or None if it cannot be determined.
     :rtype: str or None
@@ -150,6 +150,8 @@ def expected_output_prefix(input_file: str, local_var: str, target_var: str,
         table_id = mip_var_cfgs.get('Header', {}).get('table_id') or \
             Path(json_table_config).stem.split('_', maxsplit=1)[-1]
         return f'{target_var}_{table_id.split()[-1]}_'
+    if brand is not None:
+        return f'{target_var}_{brand}_'
 
     try:
         var_brand = resolve_input_file_brand(input_file, local_var, target_var, mip_var_cfgs,
@@ -234,7 +236,8 @@ def rewrite_netcdf_file_var( mip_var_cfgs: dict = None,
                              exp_overrides: Optional[Dict[str, str]] = None,
                              cmor_logfile: Optional[str] = None,
                              ocean_statics_file: Optional[str] = None,
-                             ocean_statics_dir: Optional[str] = None ) -> str:
+                             ocean_statics_dir: Optional[str] = None,
+                             brand: Optional[str] = None ) -> str:
     """
     Rewrite the input NetCDF file for a target variable in a CMIP-compliant manner and write output using CMOR.
 
@@ -246,6 +249,8 @@ def rewrite_netcdf_file_var( mip_var_cfgs: dict = None,
     :type netcdf_file: str
     :param target_var: MIP table variable name for metadata lookups.
     :type target_var: str
+    :param brand: Explicit CMIP7 brand instead of automatic disambiguation.
+    :type brand: str, optional
     :param json_exp_config: Path to experiment configuration JSON file (for dataset metadata).
     :type json_exp_config: str
     :param json_table_config: Path to MIP table JSON file.
@@ -279,6 +284,10 @@ def rewrite_netcdf_file_var( mip_var_cfgs: dict = None,
     fre_logger.info('input data:')
     fre_logger.info('     local_var = %s (modeler variable name, in filename and file)', local_var)
     fre_logger.info('    target_var = %s (MIP table variable name)', target_var)
+
+    exp_cfg_mip_era = get_json_file_data(json_exp_config)['mip_era'].upper()
+    if brand is not None and exp_cfg_mip_era != 'CMIP7':
+        raise ValueError('a brand override is only supported for CMIP7')
 
     # open the input file
     fre_logger.info('opening %s', netcdf_file)
@@ -315,11 +324,17 @@ def rewrite_netcdf_file_var( mip_var_cfgs: dict = None,
 
     # check for cmip7 case and extract possible brands here
     var_brand = None
-    exp_cfg_mip_era = get_json_file_data(json_exp_config)['mip_era'].upper()
+    units = None
     if exp_cfg_mip_era == 'CMIP7':
         try:
-            var_brand = resolve_cmip7_brand(ds, local_var, target_var, mip_var_cfgs,
-                                            var_dim_with_scalars)
+            if brand is None:
+                var_brand = resolve_cmip7_brand(ds, local_var, target_var, mip_var_cfgs,
+                                                var_dim_with_scalars)
+            else:
+                units = validate_cmip7_brand(ds, local_var, target_var, mip_var_cfgs,
+                                             var_dim_with_scalars, brand)
+                var_brand = brand
+                fre_logger.info('using explicit CMIP7 brand %s for %s', brand, local_var)
         except ValueError as exc:
             fre_logger.error('could not resolve the CMIP7 brand of %s: %s', local_var, exc)
             raise
@@ -734,11 +749,8 @@ def rewrite_netcdf_file_var( mip_var_cfgs: dict = None,
             fre_logger.info('axes now = %s', axes)
 
     # read positive/units attribute and create cmor_var
-    #units = mip_var_cfgs['variable_entry'][target_var]['units']
-    if exp_cfg_mip_era == 'CMIP7':
-        units = mip_var_cfgs['variable_entry'][f'{target_var}_{var_brand}']['units']
-    else:
-        units = mip_var_cfgs['variable_entry'][target_var]['units']
+    if units is None:
+        units = mip_var_cfgs['variable_entry'][variable_key]['units']
     fre_logger.info('units = %s', units)
 
     #positive = mip_var_cfgs['variable_entry'][target_var]['positive']
@@ -840,7 +852,8 @@ def cmorize_target_var_files(indir: str = None,
                              static_file: Optional[str] = None,
                              exp_overrides: Optional[Dict[str, str]] = None,
                              ocean_statics_file: Optional[str] = None,
-                             ocean_statics_dir: Optional[str] = None):
+                             ocean_statics_dir: Optional[str] = None,
+                             brand: Optional[str] = None):
     """
     CMORize a target variable across all NetCDF files in a directory.
 
@@ -848,6 +861,8 @@ def cmorize_target_var_files(indir: str = None,
     :type indir: str
     :param target_var: MIP table variable name for metadata lookups.
     :type target_var: str
+    :param brand: Explicit CMIP7 brand for this target variable.
+    :type brand: str, optional
     :param local_var: Modeler's variable name, used for file-targeting and reading data from files.
     :type local_var: str
     :param iso_datetime_range_arr: List of ISO datetime strings, each identifying a specific file.
@@ -905,6 +920,7 @@ def cmorize_target_var_files(indir: str = None,
 
     mip_era = get_json_file_data(json_exp_config)['mip_era'].upper() if existing_outputs is not None else None
     skipped_files = []
+    found_input = False
 
     # loop over sets of dates, each one pointing to a file
     nc_fls = {}
@@ -920,6 +936,7 @@ def cmorize_target_var_files(indir: str = None,
         if not Path(nc_fls[i]).exists():
             fre_logger.warning('input file not found, omitting: %s', nc_fls[i])
             continue
+        found_input = True
         if static_file is not None:
             with nc.Dataset(static_file, 'r') as static_ds:
                 if local_var not in static_ds.variables:
@@ -930,7 +947,7 @@ def cmorize_target_var_files(indir: str = None,
 
         if existing_outputs is not None:
             prefix = expected_output_prefix(nc_fls[i], local_var, target_var,
-                                            mip_var_cfgs, json_table_config, mip_era, reduce)
+                                            mip_var_cfgs, json_table_config, mip_era, reduce, brand)
             existing_output = find_existing_output(prefix, iso_datetime, existing_outputs)
             if existing_output is not None:
                 fre_logger.info('output already exists, skipping input file %s: %s',
@@ -976,7 +993,8 @@ def cmorize_target_var_files(indir: str = None,
                                                               exp_overrides=exp_overrides,
                                                               cmor_logfile=cmor_logfile,
                                                               ocean_statics_file=ocean_statics_file,
-                                                              ocean_statics_dir=ocean_statics_dir )
+                                                              ocean_statics_dir=ocean_statics_dir,
+                                                              brand=brand )
                 except Exception as exc:
                     if Path(cmor_logfile).exists():
                         fre_logger.info('CMOR logfile for this attempt: %s', cmor_logfile)
@@ -1023,6 +1041,9 @@ def cmorize_target_var_files(indir: str = None,
             fre_logger.warning('done processing one file!!!')
             break
 
+    if brand is not None and not found_input:
+        raise ValueError(f'no input files for {local_var!r} with brand {brand!r} in the requested range')
+
     if skipped_files:
         fre_logger.warning('%s: skipped %d of %d input file(s) whose output already exists',
                            local_var, len(skipped_files), len(iso_datetime_range_arr))
@@ -1044,12 +1065,15 @@ def cmorize_all_variables_in_dir(vars_to_run: Dict[str, Any],
                                  static_file: Optional[str] = None,
                                  exp_overrides: Optional[Dict[str, str]] = None,
                                  ocean_statics_file: Optional[str] = None,
-                                 ocean_statics_dir: Optional[str] = None) -> int:
+                                 ocean_statics_dir: Optional[str] = None,
+                                 var_brands: Optional[Dict[str, str]] = None) -> int:
     """
     CMORize all variables in a directory according to a variable mapping.
 
     :param vars_to_run: Mapping of modeler variable names to MIP table variable names.
     :type vars_to_run: dict
+    :param var_brands: Explicit CMIP7 brands keyed by modeler variable name.
+    :type var_brands: dict, optional
     :param indir: Directory containing NetCDF files to process.
     :type indir: str
     :param iso_datetime_range_arr: List of ISO datetime strings to identify files.
@@ -1085,6 +1109,7 @@ def cmorize_all_variables_in_dir(vars_to_run: Dict[str, Any],
     :type ocean_statics_dir: str, optional
     :return: 0 if last file processed was successful, 1 if last file processed failed, -1 if no files were processed.
     :rtype: int
+    :raises ValueError: If an explicitly branded variable could not be processed.
 
     .. note:: Errors for individual variables are logged and processing continues (except for run_one_mode).
     """
@@ -1092,9 +1117,11 @@ def cmorize_all_variables_in_dir(vars_to_run: Dict[str, Any],
     # loop over modeler-variable:mip-variable pairs in vars_to_run
     return_status = -1
     omissions = []
+    branded_failures = []
     for local_var in vars_to_run:
         # if the target-variable is 'good', get the name of the data inside the netcdf file.
         target_var = vars_to_run[local_var]  # often equiv to local_var but not necessarily.
+        brand = (var_brands or {}).get(local_var)
         if local_var != target_var:
             fre_logger.info('local_var == %s != %s == target_var\n'
                             'modeler variable name differs from MIP table variable name.\n'
@@ -1111,10 +1138,12 @@ def cmorize_all_variables_in_dir(vars_to_run: Dict[str, Any],
                                      reduce=(var_reduce or {}).get(local_var),
                                      static_file=static_file, exp_overrides=exp_overrides,
                                      ocean_statics_file=ocean_statics_file,
-                                     ocean_statics_dir=ocean_statics_dir)
+                                     ocean_statics_dir=ocean_statics_dir, brand=brand)
             return_status = 0
         except Exception as exc:
             return_status = 1
+            if brand is not None:
+                branded_failures.append(f'{local_var!r} with brand {brand!r}: {exc}')
             fre_logger.exception('!!!EXCEPTION CAUGHT!!!')
             fre_logger.warning('this message came from within cmorize_target_var_files')
             fre_logger.warning('COULD NOT PROCESS: %s/%s...moving on', local_var, target_var)
@@ -1141,7 +1170,19 @@ def cmorize_all_variables_in_dir(vars_to_run: Dict[str, Any],
                 fre_logger.warning('    file: %s', fpath)
         fre_logger.warning('--- END OMISSION LOG ---')
 
+    if branded_failures:
+        raise ValueError(f'could not CMORize {"; ".join(branded_failures)}')
     return return_status
+
+
+def _brand_selector(name: str, bare_names: Collection[str],
+                    known_brands: set[str]) -> tuple[str, Optional[str]]:
+    """Recognize a user-supplied brand without truncating bare names that contain underscores."""
+    variable, brand = split_cmip7_name(name)
+    if brand is not None and ('-' in brand or
+                              (name.lower() not in bare_names and brand in known_brands)):
+        return variable, brand
+    return name, None
 
 
 def cmor_run_subtool(indir: str = None,
@@ -1162,7 +1203,8 @@ def cmor_run_subtool(indir: str = None,
                      skip_existing: bool = False,
                      freq: Optional[str] = None,
                      ocean_statics_file: Optional[str] = None,
-                     ocean_statics_dir: Optional[str] = None) -> int:
+                     ocean_statics_dir: Optional[str] = None,
+                     brand: Optional[str] = None) -> int:
     """
     Main entry point for CMORization workflow, steering all routines in this file.
 
@@ -1184,8 +1226,11 @@ def cmor_run_subtool(indir: str = None,
     :type run_one_mode: bool, optional
     :param opt_var_name: If a variable list is provided, select this local variable from it and
                          preserve its MIP mapping. Without a variable list, use this name as both
-                         the input and MIP variable.
+                         the input and MIP variable. A CMIP7 ``_brand`` suffix selects that brand.
     :type opt_var_name: str, optional
+    :param brand: Explicit CMIP7 brand for ``opt_var_name``'s MIP target. The input must match
+                  the entry's dimensions and metadata, but may omit the area mask in ``cell_methods``.
+    :type brand: str, optional
     :param grid: Grid description (if gridding is specified).
     :type grid: str, optional
     :param grid_label: Grid label (must match controlled vocabulary if provided).
@@ -1216,7 +1261,8 @@ def cmor_run_subtool(indir: str = None,
     :type ocean_statics_file: str, optional
     :param ocean_statics_dir: Scratch root for cached tripolar ocean statics; defaults to ``/net2/<user>``.
     :type ocean_statics_dir: str, optional
-    :raises ValueError: If required parameters are missing or inconsistent.
+    :raises ValueError: If required parameters are missing or inconsistent or an explicitly
+                       branded variable cannot be processed.
     :raises FileNotFoundError: If required files do not exist.
     :return: 0 if successful.
     :rtype: int
@@ -1232,6 +1278,8 @@ def cmor_run_subtool(indir: str = None,
                         f'[{indir}, {json_table_config}, {json_exp_config}, {outdir}]')
     if json_var_list is None and not opt_var_name:
         raise ValueError('json_var_list is required unless opt_var_name is provided')
+    if brand is not None and not opt_var_name:
+        raise ValueError('a brand override requires opt_var_name')
 
     # Resolve before entering CMOR_tmp; these settings do not affect regular lat/lon grids.
     if ocean_statics_file is not None:
@@ -1253,6 +1301,8 @@ def cmor_run_subtool(indir: str = None,
         raise KeyError('no mip_era entry in experimental metadata configuration, the file is noncompliant!') from exc
 
     fre_logger.debug('exp_cfg_mip_era = %s', exp_cfg_mip_era)
+    if brand is not None and exp_cfg_mip_era != 'CMIP7':
+        raise ValueError('a brand override is only supported for CMIP7')
     if exp_cfg_mip_era not in ['CMIP6', 'CMIP6PLUS', 'CMIP7']:
         raise ValueError('cmor_mixer only supports CMIP6, CMIP6 Plus, and CMIP7 cases')
 
@@ -1300,20 +1350,21 @@ def cmor_run_subtool(indir: str = None,
     mip_fullvar_list = mip_var_cfgs['variable_entry'].keys()
     fre_logger.ddebug('the following variables were read from the table: %s', mip_fullvar_list)
 
-    # make the TABLE's variable list, and brand list (if CMIP7)
-    mip_var_list, mip_var_brand_list = None, None
+    # Make the table's unbranded variable names and known brand suffixes.
+    known_brands = set()
     if exp_cfg_mip_era == 'CMIP7':
         fre_logger.warning('cmip7 capabilities in-development now. extracting brands from variables '
                            'within MIP cmor table configs')
-        mip_var_list = [ var.split('_')[0] for var in mip_fullvar_list ]
-        mip_var_brand_list = [ var.split('_')[1] for var in mip_fullvar_list ]
-
-    elif exp_cfg_mip_era in ['CMIP6', 'CMIP6PLUS']:
-        mip_var_list = mip_fullvar_list
+        mip_names_and_brands = [split_cmip7_name(var) for var in mip_fullvar_list]
+        mip_var_list = dict.fromkeys(name for name, _ in mip_names_and_brands)
+        known_brands = {suffix for _, suffix in mip_names_and_brands if suffix is not None}
+    else:
+        mip_var_list = dict.fromkeys(mip_fullvar_list)
 
     fre_logger.ddebug('list of table variables we will process = \n %s', mip_var_list)
-    if mip_var_brand_list is not None:
-        fre_logger.ddebug('the following brands were extracted from the variables: %s', mip_var_brand_list)
+    if known_brands:
+        fre_logger.ddebug('the following brands were extracted from the variables: %s', known_brands)
+    mip_var_by_lower = {mip_var.lower(): mip_var for mip_var in mip_var_list}
 
     # open USER input variable list, no brands required regardless of CMIP6/7
     # these are largely for targeting GFDL's input files and reading them
@@ -1326,21 +1377,27 @@ def cmor_run_subtool(indir: str = None,
         raw_var_list = get_json_file_data(json_var_list)
         fre_logger.debug('var_list is = \n %s', raw_var_list)
 
-    # a value is either the MIP variable name, or {"name": ..., "reduce": ...} (see cmor_reduce)
-    var_list, var_reduce = {}, {}
+    # A value names the MIP target (with or without a brand) and may include a reduction.
+    var_list, var_reduce, listed_brands = {}, {}, {}
     for local_var, value in raw_var_list.items():
         try:
-            var_list[local_var], reduce = parse_varlist_value(value)
+            name, reduce = parse_varlist_value(value)
         except ValueError as exc:
             raise ValueError(f'invalid entry for {local_var} in {json_var_list}: {exc}') from exc
+        var_list[local_var], suffix = _brand_selector(name, mip_var_by_lower.keys(), known_brands)
+        if suffix is not None:
+            listed_brands[local_var] = suffix
         if reduce is not None:
             var_reduce[local_var] = reduce
 
     # CHECK that the user's input variables make sense against those in the targeted table
     # if the check(s) pass, the final list of variables to run is stored in vars_to_run
     vars_to_run = {}
-    mip_var_by_lower = {mip_var.lower(): mip_var for mip_var in mip_var_list}
+    var_brands = {}
     if opt_var_name:
+        bare_names = ({local.lower() for local in var_list} if json_var_list is not None
+                      else mip_var_by_lower.keys())
+        opt_var_name, inline_brand = _brand_selector(opt_var_name, bare_names, known_brands)
         if json_var_list is not None:
             local_matches = [local_var for local_var in var_list
                              if local_var.lower() == opt_var_name.lower()]
@@ -1354,21 +1411,35 @@ def cmor_run_subtool(indir: str = None,
             local_var = opt_var_name
             mapped_target = opt_var_name
 
+        selected_brands = {choice for choice in (brand, inline_brand, listed_brands.get(local_var))
+                           if choice is not None}
+        if len(selected_brands) > 1:
+            raise ValueError(f'conflicting CMIP7 brands for {local_var!r}: {", ".join(sorted(selected_brands))}')
+        if selected_brands:
+            var_brands[local_var] = selected_brands.pop()
         target_var = mip_var_by_lower.get(mapped_target.lower())
-        if target_var is None:
+        if target_var is None and local_var not in var_brands:
             raise ValueError(f'opt_var_name {opt_var_name!r} maps to {mapped_target!r}, '
                              'which is not contained in the target MIP table')
-        vars_to_run[local_var] = target_var
+        vars_to_run[local_var] = target_var or mapped_target
     else:
         for local_var, target_var in var_list.items():
-            if target_var not in mip_var_list: #mip_var_cfgs['variable_entry']:
+            if local_var in listed_brands:
+                var_brands[local_var] = listed_brands[local_var]
+            elif target_var not in mip_var_list:
                 fre_logger.warning('skipping local_var = %s /\n'
                                    'target_var = %s\n'
                                    'target_var not found in CMOR variable group', local_var, target_var)
                 continue
 
-            fre_logger.info('%s found in %s', target_var, Path(json_table_config).name)
             vars_to_run[local_var] = target_var
+
+    if var_brands and exp_cfg_mip_era != 'CMIP7':
+        raise ValueError('a brand override is only supported for CMIP7')
+    for local_var, selected_brand in var_brands.items():
+        cmip7_brand_entry(mip_var_cfgs, vars_to_run[local_var], selected_brand)
+    for target_var in vars_to_run.values():
+        fre_logger.info('%s found in %s', target_var, Path(json_table_config).name)
 
     if var_reduce:
         fre_logger.info('reduce methods: %s', var_reduce)
@@ -1395,7 +1466,11 @@ def cmor_run_subtool(indir: str = None,
     # if the table maps a ps variable, CMORize it first and use it as the surface-pressure
     # companion for the table's hybrid-sigma variables. the user is responsible for the mapping.
     if static_file is None and table_declares_ps(mip_var_cfgs):
-        ps_local_vars = [local_var for local_var, target in var_list.items() if target == 'ps']
+        ps_local_vars = [
+            local_var for local_var, target in var_list.items()
+            if target == 'ps' and (local_var not in listed_brands or
+                                   f'ps_{listed_brands[local_var]}' in mip_fullvar_list)
+        ]
         if ps_source is None and ps_local_vars:
             if len(ps_local_vars) > 1:
                 fre_logger.warning('multiple local variables map to ps: %s, using %s',
@@ -1448,4 +1523,5 @@ def cmor_run_subtool(indir: str = None,
                                          existing_outputs=existing_outputs, var_reduce=var_reduce,
                                          static_file=static_file, exp_overrides=exp_overrides,
                                          ocean_statics_file=ocean_statics_file,
-                                         ocean_statics_dir=ocean_statics_dir )
+                                         ocean_statics_dir=ocean_statics_dir,
+                                         var_brands=var_brands )

@@ -78,9 +78,8 @@ OPT_VAR_NAME_HELP='optional, specify a variable name to specifically process onl
 VARLIST_HELP='path pointing to a json file containing directory of key/value pairs. ' + \
              'the keys are the modeler\'s variable names used in the filename and ' + \
              'expected as the variable name within the targeted files. the values ' + \
-             'pointed to by those keys are strings representing the corresponding ' + \
-             'MIP table variable name. the key and value are often the same, ' + \
-             'but it is not required.'
+             'are the MIP table variable name (optionally with a CMIP7 _brand suffix), ' + \
+             'or an object with name and reduce fields. the key and value need not match.'
 RUN_STRICT_HELP='exit when a cmor_run_subtool call throws an exception'
 RUN_ONE_HELP='process only one file, then exit. mostly for debugging and isolating issues.'
 DRY_RUN_HELP='don\'t call the cmor_mixer subtool, just printout what would be called and move on until natural exit'
@@ -310,8 +309,11 @@ def find(varlist, table_config_dir, opt_var_name):
               required = False)
 @click.option('--opt-var-name', '--opt_var_name', type = str, default = None,
               help='Variable to process. With --varlist, selects a local variable and preserves '
-                   'its MIP mapping. Without --varlist, the name is used for both.',
+                   'its MIP mapping. Without --varlist, the name is used for both. '
+                   'Append _BRAND to select a CMIP7 brand.',
               required=False)
+@click.option('--brand', type=str,
+              help='Select a CMIP7 table brand explicitly. Requires --opt-var-name.')
 @click.option('-g', '--grid-label', '--grid_label', type = str, default = None,
               help = 'label representing grid type of input data, e.g. gn for native or gr for regridded, ' + \
                      'replaces the grid_label field in the CMOR experiment configuration file. The label must ' + \
@@ -346,31 +348,37 @@ def find(varlist, table_config_dir, opt_var_name):
               help='Scratch root for cached tripolar ocean statics. Default: /net2/<user>.')
 def run(indir, varlist, table_config, exp_config, outdir, run_one, opt_var_name,
         grid_label, grid_desc, nom_res, start, stop, calendar, freq,
-        ocean_statics_file, ocean_statics_dir):
+        ocean_statics_file, ocean_statics_dir, brand):
     """
     Rewrite climate model output files with CMIP-compliant metadata for down-stream publishing
     """
+    if brand is not None and not opt_var_name:
+        raise click.UsageError('--brand requires --opt-var-name')
     if varlist is None and not opt_var_name:
         raise click.UsageError('either --varlist or --opt-var-name must be provided')
 
-    cmor_run_subtool(
-        indir = indir,
-        json_var_list = varlist,
-        json_table_config = table_config,
-        json_exp_config = exp_config,
-        outdir = outdir,
-        run_one_mode = run_one,
-        opt_var_name = opt_var_name,
-        grid = grid_desc,
-        grid_label = grid_label,
-        nom_res = nom_res,
-        start = start,
-        stop = stop,
-        calendar_type = calendar,
-        freq = freq,
-        ocean_statics_file = ocean_statics_file,
-        ocean_statics_dir = ocean_statics_dir
-    )
+    try:
+        cmor_run_subtool(
+            indir = indir,
+            json_var_list = varlist,
+            json_table_config = table_config,
+            json_exp_config = exp_config,
+            outdir = outdir,
+            run_one_mode = run_one,
+            opt_var_name = opt_var_name,
+            grid = grid_desc,
+            grid_label = grid_label,
+            nom_res = nom_res,
+            start = start,
+            stop = stop,
+            calendar_type = calendar,
+            freq = freq,
+            ocean_statics_file = ocean_statics_file,
+            ocean_statics_dir = ocean_statics_dir,
+            brand = brand,
+        )
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
 
 
 @fremor.command('varlist')

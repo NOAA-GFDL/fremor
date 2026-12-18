@@ -203,6 +203,13 @@ def test_print_var_content_cmip7_branded_vars(tmp_path, caplog):
     assert 'pr_brandC' not in log_output
     assert 'precipitation_flux' not in log_output
 
+    caplog.clear()
+    with open(mock_table_path, 'r', encoding='utf-8') as table_file:
+        with caplog.at_level(logging.INFO):
+            print_var_content(table_file, var_name='tas_brandB')
+    assert 'found tas_brandB' in caplog.text
+    assert 'found tas_brandA' not in caplog.text
+
 
 def test_print_var_content_cmip6_variable_entry(tmp_path, caplog):
     """Log a regular CMIP6 entry while omitting fields excluded from display."""

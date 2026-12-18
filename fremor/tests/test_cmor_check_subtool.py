@@ -1707,3 +1707,23 @@ def test_cmor_check_subtool_cmip7_multi_brand_sources_get_file_checks(temp_dir, 
     # only the lat-lon brand gets the grid-label check
     assert 'grid' in files['ta_tavg-p19-hxy-air']
     assert 'grid' not in files['ta_tavg-p39-hy-air']
+
+
+def test_cmor_check_uses_pinned_brand_for_output_lookup(temp_dir, monkeypatch): # pylint: disable=redefined-outer-name
+    """A missing pinned brand is not satisfied by output for a different brand."""
+    yamlfile = _multi_brand_setup(temp_dir, None, monkeypatch)
+    root = Path(temp_dir)
+    (root / 'varlists' / 'CMIP7_atmos_atmos.list').write_text(
+        json.dumps({'temp': 'ta_tavg-p19-hxy-air'}), encoding='utf-8')
+    (root / 'varlists' / 'CMIP7_atmos_atmos_aer.list').write_text(
+        json.dumps({'temp': 'ta_tavg-p99-hxy-air'}), encoding='utf-8')
+    outdir = root / 'out'
+    outdir.mkdir()
+    (outdir / 'ta_tavg-p39-hy-air_mon_glb_g999_ESM_hist_r1i1p1f1_197901-198312.nc').touch()
+
+    report = cmor_check_subtool(yamlfile=yamlfile, check_output=True, show_mapped=True)['atmos']
+
+    assert report['one_to_one_mapped'] == {'ta': ('atmos', 'temp')}
+    assert report['unknown_mapped'] == ['ta_tavg-p99-hxy-air']
+    assert report['unmapped'] == []
+    assert report['files']['ta_tavg-p19-hxy-air']['output']['status'] == 'missing'
