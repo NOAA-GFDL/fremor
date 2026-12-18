@@ -43,6 +43,7 @@ autodoc_mock_imports = [
     'numpy',
     'yaml',
     'pytest',
+    'textual',
 ]
 
 # -- Options for HTML output -------------------------------------------------
