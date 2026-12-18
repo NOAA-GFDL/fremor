@@ -258,7 +258,7 @@ Optional but recommended:
 * ``--calendar``: Calendar type (e.g., ``julian``, ``noleap``, ``360_day``)
 
 Retrying One CMIP7 Variable With a Known Brand
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 If the postprocessed data is correct but lacks the area qualifier needed for automatic
 brand selection, use ``fremor run`` with ``--opt-var-name`` and ``--brand``. For example,
