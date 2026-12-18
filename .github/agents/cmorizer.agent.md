@@ -113,7 +113,9 @@ Use this for detailed CMOR library error output and tight debugging loops.
 | File | Purpose |
 |---|---|
 | `fremor/cmor_yamler.py` | `cmor_yaml_subtool` — iterates (table, component) pairs, calls `cmor_run_subtool` |
-| `fremor/cmor_mixer.py` | `rewrite_netcdf_file_var`, `filter_brands()`, `cmorize_all_variables_in_dir` — CMIP7 brand resolution |
+| `fremor/cmor_mixer.py` | `cmor_run_subtool`, `cmorize_all_variables_in_dir`, `rewrite_netcdf_file_var` — CMOR calls |
+| `fremor/run_inputs.py` | `cmor_run_subtool` input checks, variable list / MIP table reconciliation |
+| `fremor/brands.py` | `filter_brands()`, `resolve_cmip7_brand()` — CMIP7 brand resolution |
 | `exp_config.json` | CMOR experiment config (mip_era, calendar, source_id, etc.) — generated in working dir |
 | `varlists/CMIP7_{table}_{component}.list` | JSON `{local_var: target_var}` — empty target = not in table |
 
@@ -177,7 +179,7 @@ grep -n "Error\|ValueError\|brand.*remain\|dimensions.*do not match\|cmor-cvs" {
 2. Look 5–20 lines above it for the specific `Error:` or `ValueError:` message
 3. Classify as Type 1, Type 2, or Type 3 using the taxonomy above
 4. For **Type 3**: check `exp_config.json`, absolute vs relative `table_dir`, CMOR version, file permissions on `cmor-cvs.json`
-5. For **Type 1**: check if `filter_brands()` in `cmor_mixer.py` can be extended with additional signals
+5. For **Type 1**: check if `filter_brands()` in `brands.py` can be extended with additional signals
 6. For **Type 2**: document the dimension mismatch — this is a model-table incompatibility, not a code bug
 
 ## Code Editing Policy

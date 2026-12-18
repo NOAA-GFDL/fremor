@@ -44,6 +44,67 @@ requirements, and a local copy of the repository installed with ``pip`` using th
    pip install -e .
 
 
+Package Layout
+--------------
+
+``fremor/cli.py`` defines the commands and calls into these modules (mostly a ``*_subtool`` function;
+``resolve`` calls ``resolve_fremor_yaml`` and ``varlist`` calls ``make_simple_varlist``):
+
+.. list-table::
+   :header-rows: 1
+
+   * - Command
+     - Module
+   * - ``fremor init``
+     - ``fremor/cmor_init.py``
+   * - ``fremor config``
+     - ``fremor/cmor_config.py``
+   * - ``fremor resolve``
+     - ``fremor/cmor_resolver.py``
+   * - ``fremor stage``
+     - ``fremor/cmor_stage.py``
+   * - ``fremor find`` / ``fremor varlist``
+     - ``fremor/cmor_finder.py``
+   * - ``fremor yaml``
+     - ``fremor/cmor_yamler.py``
+   * - ``fremor run``
+     - ``fremor/cmor_mixer.py`` (CMOR calls), with input checks and variable-list / MIP-table
+       reconciliation in ``fremor/run_inputs.py``
+   * - ``fremor check``
+     - ``fremor/check/`` package (entry point in ``subtool.py``)
+   * - ``fremor map``
+     - ``fremor/map/`` package (entry point in ``subtool.py``)
+
+Shared helpers live in focused modules:
+
+* ``brands.py`` -- CMIP7 variable brands: listing, filtering, resolving, grid labels
+* ``calendars.py`` -- CF calendar name normalization and comparison
+* ``exp_config.py`` -- run-time overrides of experiment-config attributes
+* ``frequency.py`` -- FRE / ISO8601 / MIP-table frequency and chunk conversions
+* ``mip_tables.py`` -- locating MIP table JSON files for each MIP era
+* ``netcdf_utils.py`` -- small ``netCDF4`` dataset helpers
+* ``pp_layout.py`` -- FRE post-processing directory layout
+* ``ps_companion.py`` -- surface-pressure companion files for hybrid-sigma variables
+* ``statics.py`` -- locating ocean statics files
+* ``cmor_constants.py``, ``cmor_reduce.py``, ``cmor_tripolar.py``, ``cmor_validate.py``
+* private modules: ``_io.py`` (JSON / YAML reading), ``_filenames.py`` (date ranges in
+  filenames), ``_archive.py`` (tape-archive ``dmls`` / ``dmget`` helpers), ``_logging.py``
+
+The ``fremor/check/`` package splits ``fremor check`` into discovery, MIP-table queries, per-file
+findings, coverage checks, report building, text rendering, and experiment-config checks
+(``exp_config.py``). The ``fremor/map/`` package separates the session data model
+(``session.py``) from the Textual UI (``app.py``, ``screens.py``).
+
+``cmor_helpers.py``, ``cmor_check.py``, ``cmor_check_exp.py`` and ``cmor_map.py`` are
+backward-compatibility modules that only re-export names from the modules above. New code
+should import from the new locations.
+
+When a test uses ``monkeypatch`` or ``unittest.mock.patch``, patch the name in the module that
+looks it up, not in a re-export module. For example, patch ``fremor.run_inputs.get_json_file_data``
+(where ``cmor_run_subtool``'s input helpers call it) rather than ``fremor.cmor_helpers.get_json_file_data``;
+patching the re-export only replaces the name in ``cmor_helpers``, so the code under test never sees it.
+
+
 Testing Your Local Changes
 --------------------------
 
@@ -60,7 +121,7 @@ Running CLI Calls
 Most development cycles will involve focused efforts isolated to a specific ``fremor COMMAND *ARGV``,
 where ``*ARGV`` stands in for a shell-style argument vector (e.g. ``-d /path/to/input -l varlist.json``).
 The code is housed in the ``fremor/`` package directory, with the ``click`` CLI entry-point in
-``fremor/fremor.py``.
+``fremor/cli.py`` (see `Package Layout`_).
 
 The developer usually uses ``fremor COMMAND *ARGV`` as a test, focused on seeing the changes they are
 introducing, developing the code until the desired result is achieved. The specific ``fremor COMMAND *ARGV``

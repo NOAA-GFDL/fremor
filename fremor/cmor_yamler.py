@@ -29,17 +29,13 @@ import yaml
 from .cmor_constants import STATIC_FREQ
 from .cmor_mixer import cmor_run_subtool
 from .cmor_reduce import varlist_target
-from .cmor_helpers import ( check_path_existence, component_input_path, is_static_component,
-                            get_bronx_freq_from_mip_table, get_json_file_data,
-                            table_declares_ps, resolve_named_ps_source, cmip7_brands )
+from ._io import check_path_existence, get_json_file_data
+from .brands import cmip7_brands
+from .frequency import get_bronx_freq_from_mip_table
+from .pp_layout import component_input_path, is_static_component
+from .ps_companion import resolve_named_ps_source, table_declares_ps
 
 fre_logger = logging.getLogger(__name__)
-
-
-def _component_indir(pp_dir: str, freq: str, targ_comp_config: dict) -> str:
-    """Input directory holding one target component's time series for a table target, or the
-    component's static file for a static component."""
-    return component_input_path(pp_dir, freq, targ_comp_config)
 
 
 def _check_static_consistency(table_name: str, freq: Optional[str],
@@ -102,7 +98,7 @@ def _find_table_ps_source(json_mip_table_config: str, table_components_list: lis
                            [(comp['component_name'], local_var) for comp, local_var in ps_mappings])
 
     ps_comp_config, ps_local_var = ps_mappings[0]
-    ps_source = {'indir': _component_indir(pp_dir, freq, ps_comp_config), 'local_var': ps_local_var}
+    ps_source = {'indir': component_input_path(pp_dir, freq, ps_comp_config), 'local_var': ps_local_var}
     return ps_source, ps_comp_config['component_name']
 
 
@@ -360,7 +356,7 @@ def cmor_yaml_subtool( yamlfile: str = None,
                 targ_comp_config['variable_list']
             )
             fre_logger.info('json_var_list = %s', json_var_list)
-            indir = _component_indir(pp_dir, component_freq, targ_comp_config)
+            indir = component_input_path(pp_dir, component_freq, targ_comp_config)
             fre_logger.info('indir = %s', indir)
 
             fre_logger.info('PROCESSING: ( %s, %s )', table_name, component)

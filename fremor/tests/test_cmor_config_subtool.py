@@ -12,8 +12,10 @@ import yaml
 import pytest
 
 from fremor import cli
-from fremor.cmor_config import (_bronx_to_iso_chunk, _load_config_yaml, _recall_static_files,
-                                cmor_config_subtool)
+from fremor._archive import recall_files
+from fremor._io import load_cmor_yaml
+from fremor.cmor_config import cmor_config_subtool
+from fremor.cmor_helpers import bronx_to_iso_chunk
 
 
 def test_cmor_config_subtool_noppdir_err(temp_dir): # pylint: disable=redefined-outer-name
@@ -35,9 +37,9 @@ def test_cmor_config_subtool_noppdir_err(temp_dir): # pylint: disable=redefined-
 
 
 @pytest.mark.parametrize('static_files', [None, []])
-def test_recall_static_files_without_files_is_noop(static_files):
+def test_recall_files_without_files_is_noop(static_files):
     ''' no static paths need no recall attempt '''
-    _recall_static_files(static_files)
+    recall_files(static_files)
 
 
 def test_cmor_config_subtool_notabledir_err(temp_dir): # pylint: disable=redefined-outer-name
@@ -406,10 +408,10 @@ def test_cmor_config_subtool_err_no_ppcompdirs(temp_dir): # pylint: disable=rede
 
 def test_bronx_to_iso_chunk_cases():
     ''' test cases of conversion to ISO from bronx or ISO '''
-    assert _bronx_to_iso_chunk('5yr') == 'P5Y'
-    assert _bronx_to_iso_chunk('P5Y') == 'P5Y'
+    assert bronx_to_iso_chunk('5yr') == 'P5Y'
+    assert bronx_to_iso_chunk('P5Y') == 'P5Y'
     with pytest.raises(ValueError, match='chunk must be ISO8601 like P5Y or bronx-style like 5yr, got 999999'):
-        _bronx_to_iso_chunk('999999')
+        bronx_to_iso_chunk('999999')
 
 
 def test_cmor_config_subtool_no_cmip6plus_tables_err(temp_dir): # pylint: disable=redefined-outer-name
@@ -438,10 +440,10 @@ def test_cmor_config_subtool_no_cmip6plus_tables_err(temp_dir): # pylint: disabl
         )
 
 
-def test_load_config_yaml_rejects_yaml_without_cmor_section(temp_dir): # pylint: disable=redefined-outer-name
-    ''' _load_config_yaml is what fremor check/map use to resolve a self-contained yaml '''
+def testload_cmor_yaml_rejects_yaml_without_cmor_section(temp_dir): # pylint: disable=redefined-outer-name
+    ''' load_cmor_yaml is what fremor check/map use to resolve a self-contained yaml '''
     bad_yaml = Path(temp_dir) / 'bad.yaml'
     bad_yaml.write_text(yaml.safe_dump({'not_cmor': {}}), encoding='utf-8')
 
     with pytest.raises(ValueError, match='expected a top-level mapping'):
-        _load_config_yaml(str(bad_yaml))
+        load_cmor_yaml(str(bad_yaml))

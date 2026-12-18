@@ -19,8 +19,8 @@ from .cmor_mixer import cmor_run_subtool
 from .cmor_yamler import cmor_yaml_subtool
 from .cmor_resolver import resolve_fremor_yaml
 from .cmor_config import cmor_config_subtool
-from .cmor_check import cmor_check_subtool
-from .cmor_map import cmor_map_subtool
+from .check import cmor_check_subtool
+from .map import cmor_map_subtool
 from .cmor_init import cmor_init_subtool
 from .cmor_stage import cmor_stage_subtool
 

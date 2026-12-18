@@ -30,45 +30,44 @@ Functions
 
 
 from contextlib import chdir
-import glob
+from dataclasses import dataclass
 import json
 import logging
 import os
 from pathlib import Path
-import re
 import shutil
-import subprocess
 from tempfile import TemporaryDirectory
 import uuid
-from typing import Optional, List, Dict, Any, Collection
+from typing import Optional, List, Dict, Any, Callable
 
 import cmor
 import numpy as np
 import netCDF4 as nc
 
-from .cmor_helpers import ( from_ds_get_this, create_lev_bnds,
-                            get_iso_datetime_ranges, check_dataset_for_ocean_grid, get_vertical_dimension,
-                            create_tmp_dir, get_json_file_data, exp_config_overrides, warn_overridden_exp_config,
-                            normalize_calendar, get_time_calendar_ds, is_time_point,
-                            calendars_are_equivalent,
-                            resolve_mip_era_table_resource, find_ps_companion, table_declares_ps,
-                            resolve_cmip7_brand, resolve_input_file_brand, scalar_z_coords,
-                            scalar_wavelength_axis, cmip7_brand_entry, split_cmip7_name, validate_cmip7_brand,
-                            variable_grid_label, is_static_file,
-                            conv_bronx_to_cmip7_freq )
-from .cmor_reduce import apply_reduce, parse_varlist_value
+from ._io import get_json_file_data
+from .brands import ( is_time_point, resolve_cmip7_brand, resolve_input_file_brand, scalar_wavelength_axis,
+                      validate_cmip7_brand, variable_grid_label )
+from .calendars import calendars_are_equivalent, get_time_calendar_ds, normalize_calendar
+from .exp_config import exp_config_overrides, warn_overridden_exp_config
+from .frequency import conv_bronx_to_cmip7_freq
+from .mip_tables import resolve_mip_era_table_resource
+from .netcdf_utils import ( check_dataset_for_ocean_grid, create_lev_bnds, from_ds_get_this, get_vertical_dimension,
+                            scalar_z_coords )
+from .pp_layout import create_tmp_dir
+from .ps_companion import find_ps_companion
+from ._filenames import cmor_output_date_range, iso_daterange_years
+from .cmor_reduce import apply_reduce
 from .cmor_tripolar import load_tripolar_grid
 from .cmor_validate import check_exp_config_required_attributes
+from .run_inputs import ( check_required_inputs, check_var_selection, check_vars_to_run, input_file_set,
+                          load_exp_mip_era, load_mip_table, load_var_list, ps_first, resolve_static_input,
+                          resolved_path, select_listed_vars, select_opt_var, table_variables )
 from .cmor_constants import ( ACCEPTED_VERT_DIMS, NON_HYBRID_SIGMA_COORDS, ALT_HYBRID_SIGMA_COORDS,
                               DEPTH_COORDS, CMOR_NC_FILE_ACTION, CMOR_VERBOSITY,
                               CMOR_EXIT_CTL, CMOR_EXIT_CTL_BY_ERA, CMOR_MK_SUBDIRS, CMOR_LOG,
-                              CMOR_LAT_AXIS_NAME, CMOR_LON_AXIS_NAME )
+                              CMOR_LAT_AXIS_NAME, CMOR_LON_AXIS_NAME, STATIC_ISO_DATETIME )
 
 fre_logger = logging.getLogger(__name__)
-
-# stands in for an input file's date range when CMORizing from a FRE static file -- the same
-# field the static file's name, <component>.static.nc, has where a time series has its dates
-STATIC_ISO_DATETIME = 'static'
 
 
 def _pprint_cmor_logfile(cmor_logfile: Optional[str],
@@ -124,14 +123,6 @@ def index_existing_outputs(outdir: str) -> List[Path]:
             if 'CMOR_tmp' not in path.parts and path.stat().st_size > 0]
 
 
-def _iso_daterange_years(iso_daterange: str) -> Optional[tuple]:
-    """``(first_year, last_year)`` of a ``'YYYY[MM[DD..]]-YYYY[MM[DD..]]'`` range, else None."""
-    match = re.fullmatch(r'(\d{4,})-(\d{4,})', iso_daterange)
-    if match is None:
-        return None
-    return int(match.group(1)[:4]), int(match.group(2)[:4])
-
-
 def expected_output_prefix(input_file: str, local_var: str, target_var: str,
                            mip_var_cfgs: dict, json_table_config: str,
                            mip_era: str, reduce: Optional[str] = None,
@@ -183,15 +174,13 @@ def find_existing_output(prefix: Optional[str], iso_datetime: str,
     if prefix is None:
         return None
     # a time-invariant (fx) output has no date range in its name; any other input needs one
-    input_years = None if iso_datetime == STATIC_ISO_DATETIME else _iso_daterange_years(iso_datetime)
+    input_years = None if iso_datetime == STATIC_ISO_DATETIME else iso_daterange_years(iso_datetime)
     if input_years is None and iso_datetime != STATIC_ISO_DATETIME:
         return None
     for path in existing_outputs:
         if not path.name.startswith(prefix):
             continue
-        match = re.search(r'_(\d{4,}-\d{4,})\.nc$', path.name)
-        output_years = None if match is None else _iso_daterange_years(match.group(1))
-        if output_years == input_years:
+        if cmor_output_date_range(path) == input_years:
             return path
     return None
 
@@ -221,6 +210,871 @@ def _set_cmip7_seaice_long_name_override(cmor_var: int, table_id: str, target_va
     )
     if long_name:
         cmor.set_variable_attribute(cmor_var, 'long_name', 'c', long_name)
+
+
+@dataclass
+class _InputVar:
+    """The input variable, as read from its dataset, and what it carries besides its own dimensions."""
+    path: str
+    ds: nc.Dataset
+    var: Any
+    missing_val: Any
+    scalar_coords: Dict[str, Any]
+    wavelength_axis: Optional[tuple]
+    uses_ocean_grid: bool
+
+    @property
+    def var_dim(self) -> int:
+        """Number of dimensions of the variable's data."""
+        return len(self.var.shape)
+
+    @property
+    def var_dim_with_scalars(self) -> int:
+        """Number of dimensions the MIP table counts, scalar Z and wavelength coordinates included."""
+        return self.var_dim + len(self.scalar_coords) + int(self.wavelength_axis is not None)
+
+
+@dataclass(frozen=True)
+class _Target:
+    """A variable being CMORized, and the MIP table and experiment config it is CMORized with."""
+    local_var: str
+    target_var: str
+    var_brand: Optional[str]
+    mip_era: str
+    mip_var_cfgs: dict
+    json_table_config: str
+    json_exp_config: str
+
+    @property
+    def variable_key(self) -> str:
+        """The variable's entry in the MIP table, branded for CMIP7."""
+        return f'{self.target_var}_{self.var_brand}' if self.mip_era == 'CMIP7' else self.target_var
+
+
+@dataclass
+class _HorizontalCoords:
+    """Lat/lon coordinates and bounds, replaced by a tripolar ocean grid's when that one is used."""
+    lat: Any
+    lat_bnds: Any
+    lon: Any
+    lon_bnds: Any
+    tripolar: Optional[dict] = None
+
+    def use_tripolar_grid(self, tripolar_grid: dict) -> None:
+        """
+        Take the coordinates from a tripolar ocean grid, see ``load_tripolar_grid``.
+
+        :param tripolar_grid: The tripolar grid's coordinates and bounds.
+        :type tripolar_grid: dict
+        """
+        self.lat = tripolar_grid['lat']
+        self.lon = tripolar_grid['lon']
+        self.lat_bnds = tripolar_grid['lat_bnds']
+        self.lon_bnds = tripolar_grid['lon_bnds']
+        self.tripolar = tripolar_grid
+
+
+@dataclass
+class _TimeCoords:
+    """The input's time coordinates; ``has_time`` is False for time-invariant data."""
+    has_time: bool
+    axis_name: str
+    coords: Any = None
+    units: Optional[str] = None
+    bnds: Any = None
+
+    @property
+    def ntimes(self) -> Optional[int]:
+        """Number of time points, or None for time-invariant data."""
+        return len(self.coords) if self.has_time else None
+
+
+@dataclass
+class _VerticalCoords:
+    """The input's vertical dimension name (0 if none), its levels, and their units."""
+    vert_dim: Any
+    lev: Any
+    lev_units: str
+
+
+@dataclass
+class _CmorAxes:
+    """CMOR axis ids, and the tripolar grid id, as they are defined."""
+    time: Optional[int] = None
+    z: Optional[int] = None
+    y: Optional[int] = None
+    x: Optional[int] = None
+    grid: Optional[int] = None
+    wavelength: Optional[int] = None
+
+    def for_variable(self, process_tripolar_data: bool) -> List[int]:
+        """
+        The axes a CMOR variable is defined on, in CMOR's order.
+
+        :param process_tripolar_data: Whether the grid replaces the y and x axes.
+        :type process_tripolar_data: bool
+        :return: The axis ids.
+        :rtype: list of int
+        """
+        axes = []
+        for name, axis in (('cmor_time', self.time), ('cmor_z', self.z), ('cmor_wavelength', self.wavelength)):
+            if axis is not None:
+                fre_logger.info('appending %s to axes list...', name)
+                axes.append(axis)
+                fre_logger.info('axes now = %s', axes)
+
+        if process_tripolar_data:
+            axes.append(self.grid)
+            return axes
+        for name, axis in (('cmor_y', self.y), ('cmor_x', self.x)):
+            if axis is not None:
+                fre_logger.info('appending %s to axes list...', name)
+                axes.append(axis)
+                fre_logger.info('axes now = %s', axes)
+        return axes
+
+
+def _open_input(netcdf_file: str, local_var: str, target_var: str, mip_var_cfgs: dict) -> _InputVar:
+    """
+    Open the input file and read the input variable and its scalar coordinates.
+
+    :param netcdf_file: Path to the input NetCDF file, opened read-write.
+    :type netcdf_file: str
+    :param local_var: Modeler's variable name in the file.
+    :type local_var: str
+    :param target_var: MIP table variable name.
+    :type target_var: str
+    :param mip_var_cfgs: Variable table, as loaded from the MIP table JSON config.
+    :type mip_var_cfgs: dict
+    :return: The input variable, with its still-open dataset.
+    :rtype: _InputVar
+    """
+    fre_logger.info('opening %s', netcdf_file)
+    ds = nc.Dataset(netcdf_file, 'r+')
+
+    # read the input variable data using the modeler's variable name (local_var)
+    fre_logger.info('attempting to read variable data, %s', local_var)
+    var = from_ds_get_this(from_ds=ds, var_name=local_var)
+
+    # var missing_value, in numpy masked_array land, called the fill_value
+    var_missing_val = var.fill_value
+
+    fre_logger.info('var_dim = %d, local_var = %s', len(var.shape), local_var)
+
+    # detect scalar coordinate variables (0-dimensional) with axis='Z'
+    # these are auxiliary coordinates like "height" referenced via the coordinates attribute
+    # and must be accounted for before brand matching, as MIP tables count them as dimensions
+    scalar_coords = scalar_z_coords(ds, local_var)
+    wavelength_axis = scalar_wavelength_axis(ds, local_var, target_var, mip_var_cfgs)
+
+    fre_logger.info('checking input netcdf file for oceangrid condition')
+    uses_ocean_grid = check_dataset_for_ocean_grid(ds)
+    if uses_ocean_grid:
+        fre_logger.warning(
+            'cmor_mixer suspects this is ocean data, being reported on \n'
+            ' native tripolar grid. i may treat this differently than other files!'
+        )
+    return _InputVar(netcdf_file, ds, var, var_missing_val, scalar_coords, wavelength_axis, uses_ocean_grid)
+
+
+def _resolve_var_brand(src: _InputVar, *, local_var: str, target_var: str, mip_var_cfgs: dict,
+                       mip_era: str, brand: Optional[str]) -> tuple[Optional[str], Optional[str]]:
+    """
+    Resolve the CMIP7 brand of the input variable, or validate an explicit one.
+
+    :param src: The input variable.
+    :type src: _InputVar
+    :param local_var: Modeler's variable name.
+    :type local_var: str
+    :param target_var: MIP table variable name.
+    :type target_var: str
+    :param mip_var_cfgs: Variable table, as loaded from the MIP table JSON config.
+    :type mip_var_cfgs: dict
+    :param mip_era: The experiment config's mip_era, upper-cased.
+    :type mip_era: str
+    :param brand: Explicit CMIP7 brand, or None to resolve it from the input.
+    :type brand: str, optional
+    :raises ValueError: If the brand cannot be resolved or does not fit the input.
+    :return: The brand (None outside CMIP7), and the units an explicit brand dictates, if any.
+    :rtype: tuple
+    """
+    var_brand, units = None, None
+    if mip_era != 'CMIP7':
+        fre_logger.debug('non-cmip7 case detected, skipping variable brands')
+        return var_brand, units
+    try:
+        if brand is None:
+            var_brand = resolve_cmip7_brand(src.ds, local_var, target_var, mip_var_cfgs,
+                                            src.var_dim_with_scalars)
+        else:
+            units = validate_cmip7_brand(src.ds, local_var, target_var, mip_var_cfgs,
+                                         src.var_dim_with_scalars, brand)
+            var_brand = brand
+            fre_logger.info('using explicit CMIP7 brand %s for %s', brand, local_var)
+    except ValueError as exc:
+        fre_logger.error('could not resolve the CMIP7 brand of %s: %s', local_var, exc)
+        raise
+    return var_brand, units
+
+
+def _expected_mip_coord_dims(target: _Target) -> Any:
+    """
+    The dimensions the MIP table expects of the target variable.
+
+    :param target: The variable being CMORized.
+    :type target: _Target
+    :return: The table entry's dimensions, or None if it has none.
+    :rtype: str or list or None
+    """
+    try:
+        expected_mip_coord_dims = target.mip_var_cfgs['variable_entry'][target.variable_key]['dimensions']
+        fre_logger.info(
+            'I am hoping to find data for the following coordinate dimensions:\n'
+            '    expected_mip_coord_dims = %s\n',
+            expected_mip_coord_dims
+        )
+    except KeyError as exc:
+        fre_logger.warning(
+            'could not get expected coordinate dimensions for %s. '
+            '   in mip_var_cfgs file %s. \n exc = %s',
+            target.target_var, target.json_table_config, exc
+        )
+        return None
+    return expected_mip_coord_dims
+
+
+def _read_horizontal_coords(ds: nc.Dataset) -> _HorizontalCoords:
+    """
+    Read lat/lon coordinates and bounds, each None if absent.
+
+    :param ds: The input dataset.
+    :type ds: netCDF4.Dataset
+    :return: The coordinates and bounds.
+    :rtype: _HorizontalCoords
+    """
+    fre_logger.info('attempting to read coordinate, lat')
+    lat = from_ds_get_this(from_ds=ds, var_name='lat')
+    fre_logger.info('attempting to read coordinate BNDS, lat_bnds')
+    lat_bnds = from_ds_get_this(from_ds=ds, var_name='lat_bnds')
+    fre_logger.info('attempting to read coordinate, lon')
+    lon = from_ds_get_this(from_ds=ds, var_name='lon')
+    fre_logger.info('attempting to read coordinate BNDS, lon_bnds')
+    lon_bnds = from_ds_get_this(from_ds=ds, var_name='lon_bnds')
+    return _HorizontalCoords(lat, lat_bnds, lon, lon_bnds)
+
+
+def _read_time_coords(ds: nc.Dataset, target: _Target,
+                      exp_overrides: Optional[Dict[str, str]]) -> _TimeCoords:
+    """
+    Read the time coordinates, units and bounds, checking their calendar against the experiment's.
+
+    :param ds: The input dataset.
+    :type ds: netCDF4.Dataset
+    :param target: The variable being CMORized.
+    :type target: _Target
+    :param exp_overrides: Attributes set over the experiment config's, possibly its calendar.
+    :type exp_overrides: dict, optional
+    :raises ValueError: If the data's calendar does not match the experiment's.
+    :return: The time coordinates; no coordinates for time-invariant data.
+    :rtype: _TimeCoords
+    """
+    local_var = target.local_var
+    # time-invariant data (e.g. from a FRE static file) gets no time axis at all
+    time = _TimeCoords(has_time=_has_time_dim(ds, local_var),
+                       axis_name='time1' if is_time_point(
+                           getattr(ds.variables[local_var], 'cell_methods', '')) else 'time')
+    if not time.has_time:
+        fre_logger.info('%s has no time dimension, CMORizing it as a time-invariant field', local_var)
+        return time
+
+    # read in time_coords + units
+    fre_logger.info('attempting to read coordinate time, and units...')
+    time.coords = from_ds_get_this(from_ds=ds, var_name='time')
+    time.units = ds['time'].units
+    fre_logger.info('    time_coord_units = %s', time.units)
+
+    # check the calendar of the input netcdf file time coordinate, if present
+    time_coords_calendar = get_time_calendar_ds(ds)
+
+    # if it's still None, give a warning and move on.
+    if time_coords_calendar is None:
+        fre_logger.warning('WARNING input file\'s time coordinates missing calendar and/or calendar_type field'
+                           'this output could have the wrong calendar!')
+    else:
+        exp_cfg_calendar = (exp_overrides or {}).get('calendar') or \
+            get_json_file_data(target.json_exp_config)['calendar']
+        if not calendars_are_equivalent(time_coords_calendar, exp_cfg_calendar):
+            norm_time = normalize_calendar(time_coords_calendar)
+            norm_cfg = normalize_calendar(exp_cfg_calendar)
+            raise ValueError(f'data calendar type {norm_time} '
+                             f'does not match input config calendar type: {norm_cfg}')
+
+    if time.axis_name == 'time':
+        fre_logger.info('attempting to read coordinate BNDS, time_bnds')
+        time.bnds = from_ds_get_this(from_ds=ds, var_name='time_bnds')
+    return time
+
+
+def _read_vertical_coords(src: _InputVar, local_var: str, expected_mip_coord_dims: Any) -> _VerticalCoords:
+    """
+    Find the vertical dimension and its levels, or a scalar Z coordinate the MIP table expects as one.
+
+    :param src: The input variable.
+    :type src: _InputVar
+    :param local_var: Modeler's variable name.
+    :type local_var: str
+    :param expected_mip_coord_dims: The MIP table entry's dimensions, see ``_expected_mip_coord_dims``.
+    :type expected_mip_coord_dims: str or list or None
+    :raises ValueError: If the vertical dimension is not supported.
+    :return: The vertical dimension (0 if none), levels and units.
+    :rtype: _VerticalCoords
+    """
+    ds = src.ds
+    # determine the vertical dimension by looping over netcdf variables
+    vert_dim = get_vertical_dimension(ds, local_var)  # returns int(0) if not present
+    fre_logger.info('Vertical dimension of %s: %s', local_var, vert_dim)
+
+    # Check var_dim and vert_dim and assign lev if relevant.
+    lev, lev_units = None, '1'
+    if vert_dim != 0:
+        if vert_dim.lower() not in ACCEPTED_VERT_DIMS:
+            raise ValueError(f'var_dim={src.var_dim}, vert_dim = {vert_dim} is not supported') #uncovered
+        lev = ds[vert_dim]
+        if vert_dim.lower() != 'landuse':
+            lev_units = ds[vert_dim].units
+
+    # if no vertical dimension found in data but scalar Z-coordinates exist,
+    # identify the corresponding MIP axis name from expected dimensions
+    if vert_dim == 0 and src.scalar_coords and expected_mip_coord_dims is not None:
+        dims_to_check = (expected_mip_coord_dims.split()
+                         if isinstance(expected_mip_coord_dims, str)
+                         else expected_mip_coord_dims)
+        for dim_name in dims_to_check:
+            if dim_name.lower() in [d.lower() for d in ACCEPTED_VERT_DIMS]:
+                scalar_coord_name = list(src.scalar_coords.keys())[0]
+                vert_dim = dim_name
+                lev = ds.variables[scalar_coord_name]
+                lev_units = ds.variables[scalar_coord_name].units
+                fre_logger.info('scalar Z-coordinate %s mapped to MIP axis %s',
+                                scalar_coord_name, dim_name)
+                break
+    return _VerticalCoords(vert_dim, lev, lev_units)
+
+
+def _setup_cmor_dataset(target: _Target, *, exp_overrides: Optional[Dict[str, str]],
+                        has_time: bool, cmor_logfile: str) -> tuple[Any, Optional[str]]:
+    """
+    Initialize CMOR, set up its dataset from the experiment config, and load and set the MIP table.
+
+    :param target: The variable being CMORized.
+    :type target: _Target
+    :param exp_overrides: Attributes set on CMOR's dataset over the experiment config's.
+    :type exp_overrides: dict, optional
+    :param has_time: Whether the variable varies in time; CMIP7 static fields get an fx frequency.
+    :type has_time: bool
+    :param cmor_logfile: Path of CMOR's logfile.
+    :type cmor_logfile: str
+    :return: The loaded MIP table's CMOR id, and the dataset's region, if any.
+    :rtype: tuple
+    """
+    # exit control is per-era: CMIP6Plus tables always warn (see CMOR_EXIT_CTL_BY_ERA)
+    cmor_exit_ctl = CMOR_EXIT_CTL_BY_ERA.get(target.mip_era, CMOR_EXIT_CTL)
+    fre_logger.debug('cmor exit_control for %s = %s', target.mip_era, cmor_exit_ctl)
+    cmor.setup(
+        # CMOR falls back to inpath when a table's neighbors are not where it first looks.
+        # The CMIP6Plus auxiliary tables sit in Auxillary_files/, so loading one from there
+        # would otherwise leave CMOR hunting for the CV in the wrong directory.
+        inpath=str(Path(target.json_table_config).parent),
+        netcdf_file_action=CMOR_NC_FILE_ACTION,
+        set_verbosity=CMOR_VERBOSITY,
+        exit_control=cmor_exit_ctl,
+        create_subdirectories=CMOR_MK_SUBDIRS,
+        logfile=cmor_logfile
+    )
+
+    # read experiment configuration file
+    fre_logger.info('cmor is opening: json_exp_config = %s', target.json_exp_config)
+    cmor.dataset_json(target.json_exp_config)
+    for attribute, value in (exp_overrides or {}).items():
+        fre_logger.info('setting %s = %s over the exp config\'s', attribute, value)
+        cmor.set_cur_dataset_attribute(attribute, value)
+
+    # the table target's grid label suits its gridded variables; a global or zonal mean gets the
+    # label the CV reserves for it instead (CMOR itself only checks the label is in the CV)
+    variable_key = target.variable_key
+    table_grid_label = cmor.get_cur_dataset_attribute('grid_label')
+    region = cmor.get_cur_dataset_attribute('region') \
+        if cmor.has_cur_dataset_attribute('region') else None
+    grid_label = variable_grid_label(target.mip_era, variable_key,
+                                     target.mip_var_cfgs['variable_entry'].get(variable_key, {}),
+                                     table_grid_label, region)
+    if grid_label != table_grid_label:
+        fre_logger.info('%s is a global/zonal mean: grid_label %s instead of %s',
+                        variable_key, grid_label, table_grid_label)
+        cmor.set_cur_dataset_attribute('grid_label', grid_label)
+
+    # CMIP7 tables carry no frequency, so static fields need an explicit fx frequency.
+    if target.mip_era == 'CMIP7' and not has_time:
+        fre_logger.info('setting frequency = fx for time-invariant %s', target.local_var)
+        cmor.set_cur_dataset_attribute('frequency', 'fx')
+
+    # load CMOR table
+    fre_logger.info('cmor is loading+setting json_table_config = %s', target.json_table_config)
+    loaded_cmor_table_cfg = cmor.load_table(target.json_table_config)
+    cmor.set_table(loaded_cmor_table_cfg)
+    return loaded_cmor_table_cfg, region
+
+
+def _define_horizontal_axes(axes: _CmorAxes, horizontal: _HorizontalCoords, target: _Target,
+                            loaded_cmor_table_cfg: Any) -> None:
+    """
+    Define CMOR's y and x axes, and for a tripolar ocean grid the grid on them, into ``axes``.
+
+    :param axes: CMOR axis ids, to fill in.
+    :type axes: _CmorAxes
+    :param horizontal: The input's horizontal coordinates.
+    :type horizontal: _HorizontalCoords
+    :param target: The variable being CMORized.
+    :type target: _Target
+    :param loaded_cmor_table_cfg: The MIP table's CMOR id, set again after defining a tripolar grid.
+    :type loaded_cmor_table_cfg: int
+    """
+    tripolar = horizontal.tripolar
+    lat, lat_bnds = horizontal.lat, horizontal.lat_bnds
+    lon, lon_bnds = horizontal.lon, horizontal.lon_bnds
+
+    # if ocean tripolar grid, we need the CMIP grids configuration file. load it but don't set the table yet.
+    if tripolar is not None:
+        json_grids_config = resolve_mip_era_table_resource(target.json_table_config, target.mip_era, 'grids')
+        fre_logger.info('cmor is loading/opening %s', json_grids_config)
+        loaded_cmor_grids_cfg = cmor.load_table(json_grids_config)
+        cmor.set_table(loaded_cmor_grids_cfg)
+
+    # setup cmor latitude axis if relevant
+    if tripolar is not None:
+        fre_logger.warning('calling cmor.axis for a projected y coordinate!!')
+        axes.y = cmor.axis('y_deg', coord_vals=tripolar['yh'][:], cell_bounds=tripolar['yh_bnds'][:],
+                           units='degrees')
+    elif lat is None:
+        fre_logger.warning('lat or lat_bnds is None, skipping assigning cmor_y')
+    else:
+        fre_logger.info('assigning cmor_y')
+        if lat_bnds is None:
+            axes.y = cmor.axis(CMOR_LAT_AXIS_NAME, coord_vals=lat[:], units='degrees_N') #uncovered
+        else:
+            axes.y = cmor.axis(CMOR_LAT_AXIS_NAME, coord_vals=lat[:], cell_bounds=lat_bnds, units='degrees_N')
+        fre_logger.info('DONE assigning cmor_y')
+
+    # setup cmor longitude axis if relevant
+    if tripolar is not None:
+        fre_logger.warning('calling cmor.axis for a projected x coordinate!!')
+        axes.x = cmor.axis('x_deg', coord_vals=tripolar['xh'][:], cell_bounds=tripolar['xh_bnds'][:],
+                           units='degrees')
+    elif lon is None:
+        fre_logger.warning('lon or lon_bnds is None, skipping assigning cmor_x')
+    else:
+        fre_logger.info('assigning cmor_x')
+        if lon_bnds is None:
+            axes.x = cmor.axis(CMOR_LON_AXIS_NAME, coord_vals=lon[:], units='degrees_E') #uncovered
+        else:
+            axes.x = cmor.axis(CMOR_LON_AXIS_NAME, coord_vals=lon[:], cell_bounds=lon_bnds, units='degrees_E')
+        fre_logger.info('DONE assigning cmor_x')
+
+    if tripolar is not None:
+        fre_logger.warning('setting cmor.grid, process_tripolar_data = %s', True)
+        axes.grid = cmor.grid(axis_ids=[axes.y, axes.x],
+                              latitude=lat[:], longitude=lon[:],
+                              latitude_vertices=lat_bnds[:],
+                              longitude_vertices=lon_bnds[:])
+
+        # now that we are done with setting the grid, we can go back to the usual approach
+        cmor.set_table(loaded_cmor_table_cfg)
+
+
+def _define_time_axis(time: _TimeCoords) -> Optional[int]:
+    """
+    Define CMOR's time axis, with bounds if CMOR accepts them, otherwise without.
+
+    :param time: The input's time coordinates.
+    :type time: _TimeCoords
+    :return: The time axis id, or None for time-invariant data.
+    :rtype: int or None
+    """
+    if not time.has_time:
+        return None
+    fre_logger.info('assigning cmor_time')
+    try:
+        fre_logger.info('assigning cmor_time with axis %s and time_bnds=%s',
+                        time.axis_name, time.bnds is not None)
+        fre_logger.debug('Executing: \n'
+            'cmor.axis(%r, \n'
+            '    coord_vals = %s, \n'
+            '    length = %s, \n'
+            '    cell_bounds = %s, units = %s)',
+            time.axis_name, time.coords, time.ntimes, time.bnds, time.units
+        )
+        cmor_time = cmor.axis(time.axis_name,
+                              units=time.units,
+                              length=time.ntimes,
+                              coord_vals=time.coords,
+                              cell_bounds=time.bnds,
+                              interval=None)
+    except ValueError as exc:
+        fre_logger.error('exc is %s', str(exc))
+        fre_logger.info('assigning cmor_time WITHOUT time_bnds...')
+        fre_logger.debug('Executing: \n'
+            'cmor_time = cmor.axis(%r, \n'
+            '    coord_vals = %s, \n'
+            '    length = %s, \n'
+            '    cell_bounds = None, units = %s)',
+            time.axis_name, time.coords, time.ntimes, time.units
+        )
+        cmor_time = cmor.axis(time.axis_name,
+                              units=time.units,
+                              length=time.ntimes,
+                              coord_vals=time.coords,
+                              cell_bounds=None,
+                              interval=None)
+
+    fre_logger.info('DONE assigning cmor_time')
+    return cmor_time
+
+
+def _define_level_axis(vertical: _VerticalCoords, mip_era: str) -> int:
+    """
+    Define CMOR's vertical axis for coordinates that are neither depth nor hybrid-sigma, e.g. pressure
+    levels, heights or land-use types.
+
+    :param vertical: The input's vertical coordinates.
+    :type vertical: _VerticalCoords
+    :param mip_era: The experiment config's mip_era, upper-cased; it decides the land-use axis name.
+    :type mip_era: str
+    :return: The vertical axis id.
+    :rtype: int
+    """
+    if vertical.vert_dim.lower() != 'landuse':
+        lev_vals = np.atleast_1d(np.array(vertical.lev[:]))
+        return cmor.axis(vertical.vert_dim, coord_vals=lev_vals, units=vertical.lev_units)
+
+    landuse_str_list = ['primary_and_secondary_land', 'pastures', 'crops', 'urban']
+    cmor_vert_dim_name = 'landUse' if mip_era in ['CMIP6', 'CMIP6PLUS'] else 'landuse'
+    return cmor.axis(cmor_vert_dim_name,
+                     coord_vals=np.array(
+                         landuse_str_list,
+                         dtype=f'S{len(landuse_str_list[0])}'
+                     ),
+                     units=vertical.lev_units)
+
+
+def _define_depth_axis(vertical: _VerticalCoords) -> int:
+    """
+    Define CMOR's ocean depth axis, with bounds created from the levels.
+
+    :param vertical: The input's vertical coordinates.
+    :type vertical: _VerticalCoords
+    :raises KeyError: If bounds cannot be created for the levels.
+    :return: The vertical axis id.
+    :rtype: int
+    """
+    try:
+        lev_bnds = create_lev_bnds(bound_these = vertical.lev)
+        fre_logger.info('created lev_bnds...')
+    except Exception as exc:
+        fre_logger.error('the cmor module always requires vertical levels to have bounds.')
+        raise KeyError('CMOR requires the input data have vertical level boundaries (bnds)') from exc
+
+    fre_logger.info('lev_bnds = \n%s', lev_bnds)
+    return cmor.axis('depth_coord',
+                     coord_vals=vertical.lev[:],
+                     units=vertical.lev_units,
+                     cell_bounds=lev_bnds)
+
+
+def _read_surface_pressure(src: _InputVar, local_var: str, ps_file: Optional[str], ps_var: str,
+                           ps_searched: Optional[List[str]]) -> Any:
+    """
+    Read the surface pressure for hybrid-sigma data, finding its file if not given.
+
+    :param src: The input variable.
+    :type src: _InputVar
+    :param local_var: Modeler's variable name.
+    :type local_var: str
+    :param ps_file: Path to the surface-pressure file; if None, and nowhere was searched for it,
+                    it is looked for with ``find_ps_companion``.
+    :type ps_file: str, optional
+    :param ps_var: Name of the surface-pressure variable inside ``ps_file``.
+    :type ps_var: str
+    :param ps_searched: Places already searched for ``ps_file``.
+    :type ps_searched: list of str, optional
+    :raises FileNotFoundError: If there is no surface-pressure file.
+    :raises KeyError: If the file lacks the surface-pressure variable.
+    :raises ValueError: If its time length differs from the input variable's.
+    :return: The surface-pressure data.
+    :rtype: numpy.ndarray
+    """
+    netcdf_file = src.path
+    # find the surface-pressure file, see find_ps_companion for where it may come from
+    if ps_file is None and ps_searched is None:
+        ps_file, ps_var, ps_searched = find_ps_companion(netcdf_file, local_var)
+    if ps_file is None:
+        raise FileNotFoundError(
+            f'no surface-pressure (ps) file found for hybrid-sigma variable {local_var} '
+            f'in {netcdf_file}.\n'
+            '  searched:\n    ' + '\n    '.join(ps_searched or []) + '\n'
+            '  map a ps variable in this MIP table\'s variable list, provide the companion '
+            '.ps.nc file alongside the input, or set ps_component for the table in the cmor yaml.')
+    fre_logger.info('reading surface pressure %s from %s', ps_var, ps_file)
+    with nc.Dataset(ps_file) as ds_ps:
+        ps = from_ds_get_this(ds_ps, ps_var)
+    if ps is None:
+        raise KeyError(f'surface-pressure variable {ps_var} not found in {ps_file}')
+    if ps.shape[0] != src.var.shape[0]:
+        raise ValueError(
+            f'surface-pressure time length {ps.shape[0]} in {ps_file} does not match '
+            f'{local_var} time length {src.var.shape[0]} in {netcdf_file}')
+    return ps
+
+
+def _define_hybrid_sigma_axis(ds: nc.Dataset, vertical: _VerticalCoords) -> int:
+    """
+    Define CMOR's alternate hybrid-sigma axis, full or half levels, and its ``ap`` and ``b`` zfactors.
+
+    :param ds: The input dataset, holding the ``ap``/``b`` coefficients and their bounds.
+    :type ds: netCDF4.Dataset
+    :param vertical: The input's vertical coordinates.
+    :type vertical: _VerticalCoords
+    :return: The vertical axis id.
+    :rtype: int
+    """
+    vert_dim, lev, lev_units = vertical.vert_dim, vertical.lev, vertical.lev_units
+    # assign lev_half specifics
+    if vert_dim == 'levhalf':
+        cmor_z = cmor.axis('alternate_hybrid_sigma_half',
+                           coord_vals=lev[:],
+                           units=lev_units)
+        ierr_ap = cmor.zfactor(zaxis_id=cmor_z,
+                               zfactor_name='ap_half',
+                               axis_ids=[cmor_z, ],
+                               zfactor_values=ds['ap_bnds'][:],
+                               units=ds['ap_bnds'].units)
+        ierr_b = cmor.zfactor(zaxis_id=cmor_z,
+                              zfactor_name='b_half',
+                              axis_ids=[cmor_z, ],
+                              zfactor_values=ds['b_bnds'][:],
+                              units=ds['b_bnds'].units)
+    else:
+        cmor_z = cmor.axis('alternate_hybrid_sigma',
+                           coord_vals=lev[:],
+                           units=lev_units,
+                           cell_bounds=ds[vert_dim + '_bnds'])
+        ierr_ap = cmor.zfactor(zaxis_id=cmor_z,
+                               zfactor_name='ap',
+                               axis_ids=[cmor_z, ],
+                               zfactor_values=ds['ap'][:],
+                               zfactor_bounds=ds['ap_bnds'][:],
+                               units=ds['ap'].units)
+        ierr_b = cmor.zfactor(zaxis_id=cmor_z,
+                              zfactor_name='b',
+                              axis_ids=[cmor_z, ],
+                              zfactor_values=ds['b'][:],
+                              zfactor_bounds=ds['b_bnds'][:],
+                              units=ds['b'].units)
+
+    fre_logger.info('ierr_ap after calling cmor_zfactor: %s\n', ierr_ap)
+    fre_logger.info('ierr_b after calling cmor_zfactor: %s', ierr_b)
+    return cmor_z
+
+
+def _define_ps_zfactor(axes: _CmorAxes) -> int:
+    """
+    Define the surface-pressure zfactor of a hybrid-sigma axis, on the time and horizontal axes.
+
+    :param axes: CMOR axis ids, the vertical one defined.
+    :type axes: _CmorAxes
+    :return: The surface-pressure zfactor id.
+    :rtype: int
+    """
+    axis_ids = []
+    # might there need to be a conditional check for tripolar ocean data here as well? TODO
+    for name, axis in (('cmor_time', axes.time), ('cmor_y', axes.y), ('cmor_x', axes.x)):
+        if axis is not None:
+            fre_logger.info('appending %s to axis_ids list...', name)
+            axis_ids.append(axis)
+            fre_logger.info('axis_ids now = %s', axis_ids)
+
+    return cmor.zfactor(zaxis_id=axes.z,
+                        zfactor_name='ps',
+                        axis_ids=axis_ids,
+                        units='Pa')
+
+
+def _define_vertical_axis(axes: _CmorAxes, src: _InputVar, vertical: _VerticalCoords, target: _Target,
+                          ps_companion: tuple) -> Optional[tuple]:
+    """
+    Define CMOR's vertical axis, if any, into ``axes``; for hybrid-sigma data, also its zfactors.
+
+    :param axes: CMOR axis ids, the time and horizontal ones defined.
+    :type axes: _CmorAxes
+    :param src: The input variable.
+    :type src: _InputVar
+    :param vertical: The input's vertical coordinates.
+    :type vertical: _VerticalCoords
+    :param target: The variable being CMORized.
+    :type target: _Target
+    :param ps_companion: ``(ps_file, ps_var, ps_searched)``, see ``_read_surface_pressure``.
+    :type ps_companion: tuple
+    :return: For hybrid-sigma data, the surface-pressure zfactor id and data to write; otherwise None.
+    :rtype: tuple or None
+    """
+    if vertical.lev is None:
+        return None
+    fre_logger.info('assigning cmor_z')
+
+    vert_dim = vertical.vert_dim
+    ps_write = None
+    if vert_dim.lower() in NON_HYBRID_SIGMA_COORDS:
+        fre_logger.info('vert_dim is NON_HYBRID_SIGMA_COORDS')
+        axes.z = _define_level_axis(vertical, target.mip_era)
+    elif vert_dim.lower() in DEPTH_COORDS:
+        fre_logger.info('vert_dim is DEPTH_COORDS')
+        axes.z = _define_depth_axis(vertical)
+    elif vert_dim in ALT_HYBRID_SIGMA_COORDS:
+        fre_logger.info('vert_dim is ALT_HYBRID_SIGMA_COORDS')
+        ps = _read_surface_pressure(src, target.local_var, *ps_companion)
+        axes.z = _define_hybrid_sigma_axis(src.ds, vertical)
+        ps_write = (_define_ps_zfactor(axes), ps)
+
+    fre_logger.info('DONE assigning cmor_z')
+    return ps_write
+
+
+def _set_cmip7_cell_measures(cmor_var: int, target: _Target, region: Optional[str]) -> None:
+    """
+    Set a CMIP7 variable's ``cell_measures`` from the tables' ``CMIP7_cell_measures.json``.
+
+    :param cmor_var: The CMOR variable id.
+    :type cmor_var: int
+    :param target: The variable being CMORized.
+    :type target: _Target
+    :param region: The dataset's region, if any.
+    :type region: str, optional
+    """
+    fre_logger.info('NOW trying to add the cell_measures field from CMIP7_cell_measures.json')
+    with open(f'{Path(target.json_table_config).parent}/CMIP7_cell_measures.json', 'r', encoding='utf-8') as handle:
+        cell_measures = json.load(handle)['cell_measures']
+
+        fre_logger.debug('setting cell_measures attribute for cmor variable: %s', cmor_var)
+        cmor.set_variable_attribute(
+            cmor_var,
+            'cell_measures',
+            'c',
+            cell_measures.get(
+                _cmip7_cell_measures_key(
+                    target.mip_var_cfgs['Header']['table_id'],
+                    target.target_var,
+                    target.var_brand,
+                    cmor.get_cur_dataset_attribute('frequency'),
+                    region,
+                ),
+                '',
+            ),
+        )
+
+
+def _define_variable(target: _Target, axes: List[int], *, units: Optional[str], missing_value: Any,
+                     region: Optional[str]) -> int:
+    """
+    Define the CMOR variable; a CMIP7 one also gets its cell_measures and any long_name override.
+
+    :param target: The variable being CMORized.
+    :type target: _Target
+    :param axes: The variable's CMOR axis ids, see ``_CmorAxes.for_variable``.
+    :type axes: list of int
+    :param units: Units dictated by an explicit CMIP7 brand; if None, the MIP table entry's.
+    :type units: str, optional
+    :param missing_value: The input variable's fill value.
+    :param region: The dataset's region, if any.
+    :type region: str, optional
+    :return: The CMOR variable id.
+    :rtype: int
+    """
+    variable_key = target.variable_key
+    variable_entry = target.mip_var_cfgs['variable_entry'][variable_key]
+    # read positive/units attribute and create cmor_var
+    if units is None:
+        units = variable_entry['units']
+    fre_logger.info('units = %s', units)
+
+    positive = variable_entry['positive']
+    fre_logger.info('positive = %s', positive)
+
+    if target.mip_era != 'CMIP7':
+        fre_logger.info('cmor.variable call: for target_var = %s ', variable_key)
+        cmor_var = cmor.variable(variable_key, units, axes,
+                                 missing_value = missing_value,
+                                 positive = positive)
+        fre_logger.info('DONE cmor.variable call: for target_var = %s ', variable_key)
+        return cmor_var
+
+    fre_logger.info('cmor.variable call: for cmip7_target_var = %s ', variable_key)
+    cmor_var = cmor.variable(variable_key, units, axes,
+                             missing_value = missing_value,
+                             positive = positive)
+    fre_logger.info('DONE cmor.variable call: for cmip7_target_var = %s ', variable_key)
+
+    _set_cmip7_cell_measures(cmor_var, target, region)
+    _set_cmip7_seaice_long_name_override(
+        cmor_var,
+        target.mip_var_cfgs['Header']['table_id'],
+        target.target_var,
+        target.var_brand,
+        cmor.get_cur_dataset_attribute('frequency'),
+        region,
+        target.json_table_config,
+    )
+    return cmor_var
+
+
+def _write_and_close(src: _InputVar, cmor_var: int, ps_write: Optional[tuple],
+                     ntimes_passed: Optional[int], cmor_logfile: str) -> str:
+    """
+    Write the variable's data, and any surface pressure, close the output and tear CMOR down.
+
+    :param src: The input variable; its dataset is closed.
+    :type src: _InputVar
+    :param cmor_var: The CMOR variable id.
+    :type cmor_var: int
+    :param ps_write: For hybrid-sigma data, the surface-pressure zfactor id and data, see
+                     ``_define_vertical_axis``; otherwise None.
+    :type ps_write: tuple, optional
+    :param ntimes_passed: Number of time points, or None for time-invariant data.
+    :type ntimes_passed: int, optional
+    :param cmor_logfile: Path of CMOR's logfile, printed and moved next to the output.
+    :type cmor_logfile: str
+    :return: Absolute path to the output file written by cmor.close.
+    :rtype: str
+    """
+    fre_logger.info('cmor.write call: for var data into cmor_var')
+    cmor.write(cmor_var, src.var)
+    fre_logger.info('DONE cmor.write call: for var data into cmor_var')
+    if ps_write is not None:
+        ips, ps = ps_write
+        fre_logger.info('cmor.write call: for interp-pressure data (ips)')
+        cmor.write(ips, ps, store_with=cmor_var, ntimes_passed=ntimes_passed)
+        fre_logger.info('DONE cmor.write call: for interp-pressure data (ips)')
+
+    fre_logger.info('cmor.close call: for cmor_var')
+    filename = cmor.close(cmor_var, file_name=True, preserve=False)
+    fre_logger.info('DONE cmor.close call: for cmor_var')
+    filename = str( Path(filename).resolve() )
+    fre_logger.info('returned by cmor.close: filename = %s', filename)
+    fre_logger.info('closing netcdf4 dataset... ds')
+    src.ds.close()
+    fre_logger.info('tearing-down the cmor module instance')
+    cmor.close()
+    fre_logger.info('cmor module instance torn down. logging the output')
+    _pprint_cmor_logfile(cmor_logfile, filename)
+    return filename
 
 
 def rewrite_netcdf_file_var( mip_var_cfgs: dict = None,
@@ -289,550 +1143,166 @@ def rewrite_netcdf_file_var( mip_var_cfgs: dict = None,
     if brand is not None and exp_cfg_mip_era != 'CMIP7':
         raise ValueError('a brand override is only supported for CMIP7')
 
-    # open the input file
-    fre_logger.info('opening %s', netcdf_file)
-    ds = nc.Dataset(netcdf_file, 'r+')
+    src = _open_input(netcdf_file, local_var, target_var, mip_var_cfgs)
+    var_brand, units = _resolve_var_brand(src, local_var=local_var, target_var=target_var,
+                                          mip_var_cfgs=mip_var_cfgs, mip_era=exp_cfg_mip_era, brand=brand)
+    target = _Target(local_var, target_var, var_brand, exp_cfg_mip_era, mip_var_cfgs,
+                     json_table_config, json_exp_config)
 
-    # read the input variable data using the modeler's variable name (local_var)
-    fre_logger.info('attempting to read variable data, %s', local_var)
-    var = from_ds_get_this(from_ds=ds, var_name=local_var)
+    # read what coordinate(s) we're going to be expecting for the variable according to the mip table
+    expected_mip_coord_dims = _expected_mip_coord_dims(target)
+    horizontal = _read_horizontal_coords(src.ds)
+    time = _read_time_coords(src.ds, target, exp_overrides)
+    vertical = _read_vertical_coords(src, local_var, expected_mip_coord_dims)
 
-    ## var type
-    #var_dtype = var.dtype
+    if all([src.uses_ocean_grid, horizontal.lat is None, horizontal.lon is None]):
+        horizontal.use_tripolar_grid(load_tripolar_grid(ds=src.ds, netcdf_file=netcdf_file, prev_path=prev_path,
+                                                        local_var=local_var,
+                                                        ocean_statics_file=ocean_statics_file,
+                                                        ocean_statics_dir=ocean_statics_dir))
 
-    # var missing_value, in numpy masked_array land, called the fill_value
-    var_missing_val = var.fill_value
-
-    # grab var_dim
-    var_dim = len(var.shape)
-    fre_logger.info('var_dim = %d, local_var = %s', var_dim, local_var)
-
-    # detect scalar coordinate variables (0-dimensional) with axis='Z'
-    # these are auxiliary coordinates like "height" referenced via the coordinates attribute
-    # and must be accounted for before brand matching, as MIP tables count them as dimensions
-    scalar_coords = scalar_z_coords(ds, local_var)
-    wavelength_axis = scalar_wavelength_axis(ds, local_var, target_var, mip_var_cfgs)
-    var_dim_with_scalars = var_dim + len(scalar_coords) + int(wavelength_axis is not None)
-
-    fre_logger.info('checking input netcdf file for oceangrid condition')
-    uses_ocean_grid = check_dataset_for_ocean_grid(ds)
-    if uses_ocean_grid:
-        fre_logger.warning(
-            'cmor_mixer suspects this is ocean data, being reported on \n'
-            ' native tripolar grid. i may treat this differently than other files!'
-        )
-
-    # check for cmip7 case and extract possible brands here
-    var_brand = None
-    units = None
-    if exp_cfg_mip_era == 'CMIP7':
-        try:
-            if brand is None:
-                var_brand = resolve_cmip7_brand(ds, local_var, target_var, mip_var_cfgs,
-                                                var_dim_with_scalars)
-            else:
-                units = validate_cmip7_brand(ds, local_var, target_var, mip_var_cfgs,
-                                             var_dim_with_scalars, brand)
-                var_brand = brand
-                fre_logger.info('using explicit CMIP7 brand %s for %s', brand, local_var)
-        except ValueError as exc:
-            fre_logger.error('could not resolve the CMIP7 brand of %s: %s', local_var, exc)
-            raise
-    else:
-        fre_logger.debug('non-cmip7 case detected, skipping variable brands')
-
-    # try to read what coordinate(s) we're going to be expecting for the variable according to the mip table and compare
-    expected_mip_coord_dims = None
-    try:
-        if exp_cfg_mip_era == 'CMIP7':
-            expected_mip_coord_dims = mip_var_cfgs['variable_entry'][f'{target_var}_{var_brand}']['dimensions']
-        else:
-            expected_mip_coord_dims = mip_var_cfgs['variable_entry'][target_var]['dimensions']
-
-        fre_logger.info(
-            'I am hoping to find data for the following coordinate dimensions:\n'
-            '    expected_mip_coord_dims = %s\n',
-            expected_mip_coord_dims
-        )
-    except KeyError as exc:
-        fre_logger.warning(
-            'could not get expected coordinate dimensions for %s. '
-            '   in mip_var_cfgs file %s. \n exc = %s',
-            target_var, json_table_config, exc
-        )
-
-    # Attempt to read lat/lon coordinates and bnds. will check for none later
-    fre_logger.info('attempting to read coordinate, lat')
-    lat = from_ds_get_this(from_ds=ds, var_name='lat')
-    fre_logger.info('attempting to read coordinate BNDS, lat_bnds')
-    lat_bnds = from_ds_get_this(from_ds=ds, var_name='lat_bnds')
-    fre_logger.info('attempting to read coordinate, lon')
-    lon = from_ds_get_this(from_ds=ds, var_name='lon')
-    fre_logger.info('attempting to read coordinate BNDS, lon_bnds')
-    lon_bnds = from_ds_get_this(from_ds=ds, var_name='lon_bnds')
-
-    # time-invariant data (e.g. from a FRE static file) gets no time axis at all
-    has_time = _has_time_dim(ds, local_var)
-    time_axis_name = 'time1' if is_time_point(
-        getattr(ds.variables[local_var], 'cell_methods', '')) else 'time'
-    time_coords, time_coord_units, time_bnds = None, None, None
-    if not has_time:
-        fre_logger.info('%s has no time dimension, CMORizing it as a time-invariant field', local_var)
-    else:
-        # read in time_coords + units
-        fre_logger.info('attempting to read coordinate time, and units...')
-        time_coords = from_ds_get_this(from_ds=ds, var_name='time')
-        time_coord_units = ds['time'].units
-        fre_logger.info('    time_coord_units = %s', time_coord_units)
-
-        # check the calendar of the input netcdf file time coordinate, if present
-        time_coords_calendar = get_time_calendar_ds(ds)
-
-        # if it's still None, give a warning and move on.
-        if time_coords_calendar is None:
-            fre_logger.warning('WARNING input file\'s time coordinates missing calendar and/or calendar_type field'
-                               'this output could have the wrong calendar!')
-        else:
-            exp_cfg_calendar = (exp_overrides or {}).get('calendar') or \
-                get_json_file_data(json_exp_config)['calendar']
-            if not calendars_are_equivalent(time_coords_calendar, exp_cfg_calendar):
-                norm_time = normalize_calendar(time_coords_calendar)
-                norm_cfg = normalize_calendar(exp_cfg_calendar)
-                raise ValueError(f'data calendar type {norm_time} '
-                                 f'does not match input config calendar type: {norm_cfg}')
-
-        if time_axis_name == 'time':
-            fre_logger.info('attempting to read coordinate BNDS, time_bnds')
-            time_bnds = from_ds_get_this(from_ds=ds, var_name='time_bnds')
-
-    # determine the vertical dimension by looping over netcdf variables
-    vert_dim = get_vertical_dimension(ds, local_var)  # returns int(0) if not present
-    fre_logger.info('Vertical dimension of %s: %s', local_var, vert_dim)
-
-    # Check var_dim and vert_dim and assign lev if relevant.
-    lev, lev_units = None, '1'
-    lev_bnds = None
-    if vert_dim != 0:
-        if vert_dim.lower() not in ACCEPTED_VERT_DIMS:
-            raise ValueError(f'var_dim={var_dim}, vert_dim = {vert_dim} is not supported') #uncovered
-        lev = ds[vert_dim]
-        if vert_dim.lower() != 'landuse':
-            lev_units = ds[vert_dim].units
-
-    # if no vertical dimension found in data but scalar Z-coordinates exist,
-    # identify the corresponding MIP axis name from expected dimensions
-    if vert_dim == 0 and scalar_coords and expected_mip_coord_dims is not None:
-        dims_to_check = (expected_mip_coord_dims.split()
-                         if isinstance(expected_mip_coord_dims, str)
-                         else expected_mip_coord_dims)
-        for dim_name in dims_to_check:
-            if dim_name.lower() in [d.lower() for d in ACCEPTED_VERT_DIMS]:
-                scalar_coord_name = list(scalar_coords.keys())[0]
-                vert_dim = dim_name
-                lev = ds.variables[scalar_coord_name]
-                lev_units = ds.variables[scalar_coord_name].units
-                fre_logger.info('scalar Z-coordinate %s mapped to MIP axis %s',
-                                scalar_coord_name, dim_name)
-                break
-
-    process_tripolar_data = all([uses_ocean_grid, lat is None, lon is None])
-    xh, yh = None, None
-    xh_bnds, yh_bnds = None, None
-    if process_tripolar_data:
-        tripolar_grid = load_tripolar_grid(ds=ds, netcdf_file=netcdf_file, prev_path=prev_path,
-                                           local_var=local_var,
-                                           ocean_statics_file=ocean_statics_file,
-                                           ocean_statics_dir=ocean_statics_dir)
-        lat      = tripolar_grid['lat']
-        lon      = tripolar_grid['lon']
-        lat_bnds = tripolar_grid['lat_bnds']
-        lon_bnds = tripolar_grid['lon_bnds']
-        yh       = tripolar_grid['yh']
-        xh       = tripolar_grid['xh']
-        yh_bnds  = tripolar_grid['yh_bnds']
-        xh_bnds  = tripolar_grid['xh_bnds']
-
-    # now we set up the cmor module object
-    # initialize CMOR
     cmor_logfile = cmor_logfile or _cmor_logfile_for_attempt(netcdf_file)
-    # exit control is per-era: CMIP6Plus tables always warn (see CMOR_EXIT_CTL_BY_ERA)
-    cmor_exit_ctl = CMOR_EXIT_CTL_BY_ERA.get(exp_cfg_mip_era, CMOR_EXIT_CTL)
-    fre_logger.debug('cmor exit_control for %s = %s', exp_cfg_mip_era, cmor_exit_ctl)
-    cmor.setup(
-        # CMOR falls back to inpath when a table's neighbors are not where it first looks.
-        # The CMIP6Plus auxiliary tables sit in Auxillary_files/, so loading one from there
-        # would otherwise leave CMOR hunting for the CV in the wrong directory.
-        inpath=str(Path(json_table_config).parent),
-        netcdf_file_action=CMOR_NC_FILE_ACTION,
-        set_verbosity=CMOR_VERBOSITY,
-        exit_control=cmor_exit_ctl,
-        create_subdirectories=CMOR_MK_SUBDIRS,
-        logfile=cmor_logfile
-    )
+    loaded_cmor_table_cfg, region = _setup_cmor_dataset(target, exp_overrides=exp_overrides,
+                                                        has_time=time.has_time, cmor_logfile=cmor_logfile)
 
-    # read experiment configuration file
-    fre_logger.info('cmor is opening: json_exp_config = %s', json_exp_config)
-    cmor.dataset_json(json_exp_config)
-    for attribute, value in (exp_overrides or {}).items():
-        fre_logger.info('setting %s = %s over the exp config\'s', attribute, value)
-        cmor.set_cur_dataset_attribute(attribute, value)
+    axes = _CmorAxes()
+    _define_horizontal_axes(axes, horizontal, target, loaded_cmor_table_cfg)
+    axes.time = _define_time_axis(time)
+    ps_write = _define_vertical_axis(axes, src, vertical, target, (ps_file, ps_var, ps_searched))
+    if src.wavelength_axis is not None:
+        wavelength_dim, wavelength_value = src.wavelength_axis
+        axes.wavelength = cmor.axis(wavelength_dim, coord_vals=[wavelength_value], units='nm')
 
-    # the table target's grid label suits its gridded variables; a global or zonal mean gets the
-    # label the CV reserves for it instead (CMOR itself only checks the label is in the CV)
-    variable_key = f'{target_var}_{var_brand}' if exp_cfg_mip_era == 'CMIP7' else target_var
-    table_grid_label = cmor.get_cur_dataset_attribute('grid_label')
-    region = cmor.get_cur_dataset_attribute('region') \
-        if cmor.has_cur_dataset_attribute('region') else None
-    grid_label = variable_grid_label(exp_cfg_mip_era, variable_key,
-                                     mip_var_cfgs['variable_entry'].get(variable_key, {}),
-                                     table_grid_label, region)
-    if grid_label != table_grid_label:
-        fre_logger.info('%s is a global/zonal mean: grid_label %s instead of %s',
-                        variable_key, grid_label, table_grid_label)
-        cmor.set_cur_dataset_attribute('grid_label', grid_label)
-
-    # CMIP7 tables carry no frequency, so static fields need an explicit fx frequency.
-    if exp_cfg_mip_era == 'CMIP7' and not has_time:
-        fre_logger.info('setting frequency = fx for time-invariant %s', local_var)
-        cmor.set_cur_dataset_attribute('frequency', 'fx')
-
-    # load CMOR table
-    fre_logger.info('cmor is loading+setting json_table_config = %s', json_table_config)
-    loaded_cmor_table_cfg = cmor.load_table(json_table_config)
-    cmor.set_table(loaded_cmor_table_cfg)
-
-    # if ocean tripolar grid, we need the CMIP grids configuration file. load it but don't set the table yet.
-    json_grids_config, loaded_cmor_grids_cfg = None, None
-    if process_tripolar_data:
-        json_grids_config = resolve_mip_era_table_resource(json_table_config, exp_cfg_mip_era, 'grids')
-        fre_logger.info('cmor is loading/opening %s', json_grids_config)
-        loaded_cmor_grids_cfg = cmor.load_table(json_grids_config)
-        cmor.set_table(loaded_cmor_grids_cfg)
-
-    # setup cmor latitude axis if relevant
-    cmor_y = None
-    if process_tripolar_data:
-        fre_logger.warning('calling cmor.axis for a projected y coordinate!!')
-        cmor_y = cmor.axis('y_deg', coord_vals=yh[:], cell_bounds=yh_bnds[:], units='degrees')
-    elif lat is None:
-        fre_logger.warning('lat or lat_bnds is None, skipping assigning cmor_y')
-    else:
-        fre_logger.info('assigning cmor_y')
-        if lat_bnds is None:
-            cmor_y = cmor.axis(CMOR_LAT_AXIS_NAME, coord_vals=lat[:], units='degrees_N') #uncovered
-        else:
-            cmor_y = cmor.axis(CMOR_LAT_AXIS_NAME, coord_vals=lat[:], cell_bounds=lat_bnds, units='degrees_N')
-        fre_logger.info('DONE assigning cmor_y')
-
-    # setup cmor longitude axis if relevant
-    cmor_x = None
-    if process_tripolar_data:
-        fre_logger.warning('calling cmor.axis for a projected x coordinate!!')
-        cmor_x = cmor.axis('x_deg', coord_vals=xh[:], cell_bounds=xh_bnds[:], units='degrees')
-    elif lon is None:
-        fre_logger.warning('lon or lon_bnds is None, skipping assigning cmor_x')
-    else:
-        fre_logger.info('assigning cmor_x')
-        if lon_bnds is None:
-            cmor_x = cmor.axis(CMOR_LON_AXIS_NAME, coord_vals=lon[:], units='degrees_E') #uncovered
-        else:
-            cmor_x = cmor.axis(CMOR_LON_AXIS_NAME, coord_vals=lon[:], cell_bounds=lon_bnds, units='degrees_E')
-        fre_logger.info('DONE assigning cmor_x')
-
-    cmor_grid = None
-    if process_tripolar_data:
-        fre_logger.warning('setting cmor.grid, process_tripolar_data = %s', process_tripolar_data)
-        cmor_grid = cmor.grid(axis_ids=[cmor_y, cmor_x],
-                              latitude=lat[:], longitude=lon[:],
-                              latitude_vertices=lat_bnds[:],
-                              longitude_vertices=lon_bnds[:])
-
-        # now that we are done with setting the grid, we can go back to the usual approach
-        cmor.set_table(loaded_cmor_table_cfg)
-
-    # setup cmor time axis if relevant
-    cmor_time = None
-    ntimes_passed = None
-    if has_time:
-        fre_logger.info('assigning cmor_time')
-        try:
-            fre_logger.info('assigning cmor_time with axis %s and time_bnds=%s',
-                            time_axis_name, time_bnds is not None)
-            ntimes_passed=len(time_coords)
-            fre_logger.debug('Executing: \n'
-                'cmor.axis(%r, \n'
-                '    coord_vals = %s, \n'
-                '    length = %s, \n'
-                '    cell_bounds = %s, units = %s)',
-                time_axis_name, time_coords, ntimes_passed, time_bnds, time_coord_units
-            )
-            cmor_time = cmor.axis(time_axis_name,
-                                  units=time_coord_units,
-                                  length=ntimes_passed,
-                                  coord_vals=time_coords,
-                                  cell_bounds=time_bnds,
-                                  interval=None)#interval='mon')#
-        except ValueError as exc:
-            fre_logger.error('exc is %s', str(exc))
-            fre_logger.info('assigning cmor_time WITHOUT time_bnds...')
-            ntimes_passed=len(time_coords)
-            fre_logger.debug('Executing: \n'
-                'cmor_time = cmor.axis(%r, \n'
-                '    coord_vals = %s, \n'
-                '    length = %s, \n'
-                '    cell_bounds = None, units = %s)',
-                time_axis_name, time_coords, ntimes_passed, time_coord_units
-            )
-            cmor_time = cmor.axis(time_axis_name,
-                                  units=time_coord_units,
-                                  length=ntimes_passed,
-                                  coord_vals=time_coords,
-                                  cell_bounds=None,
-                                  interval=None)#interval='mon')
-
-        fre_logger.info('DONE assigning cmor_time')
-
-    # other vertical-axis-relevant initializations
-    save_ps, ps, ips = False, None, None
-    ierr_ap, ierr_b = None, None
-
-    # set cmor vertical axis if relevant
-    cmor_z = None
-    if lev is not None:
-        fre_logger.info('assigning cmor_z')
-
-        if vert_dim.lower() in NON_HYBRID_SIGMA_COORDS:
-            fre_logger.info('vert_dim is NON_HYBRID_SIGMA_COORDS')
-            if vert_dim.lower() != 'landuse':
-                cmor_vert_dim_name = vert_dim
-                lev_vals = np.atleast_1d(np.array(lev[:]))
-                cmor_z = cmor.axis(cmor_vert_dim_name,
-                                   coord_vals=lev_vals, units=lev_units)
-            else:
-                landuse_str_list = ['primary_and_secondary_land', 'pastures', 'crops', 'urban']
-                cmor_vert_dim_name = 'landUse' if exp_cfg_mip_era in ['CMIP6', 'CMIP6PLUS'] else 'landuse'
-                cmor_z = cmor.axis(cmor_vert_dim_name,
-                                   coord_vals=np.array(
-                                       landuse_str_list,
-                                       dtype=f'S{len(landuse_str_list[0])}'
-                                   ),
-                                   units=lev_units)
-
-        elif vert_dim.lower() in DEPTH_COORDS:
-            fre_logger.info('vert_dim is DEPTH_COORDS')
-            try:
-                lev_bnds = create_lev_bnds(bound_these = lev)
-                fre_logger.info('created lev_bnds...')
-            except Exception as exc:
-                fre_logger.error('the cmor module always requires vertical levels to have bounds.')
-                raise KeyError('CMOR requires the input data have vertical level boundaries (bnds)') from exc
-
-            fre_logger.info('lev_bnds = \n%s', lev_bnds)
-            cmor_z = cmor.axis('depth_coord',
-                               coord_vals=lev[:],
-                               units=lev_units,
-                               cell_bounds=lev_bnds)
-
-        elif vert_dim in ALT_HYBRID_SIGMA_COORDS:
-            fre_logger.info('vert_dim is ALT_HYBRID_SIGMA_COORDS')
-            # find the surface-pressure file, see find_ps_companion for where it may come from
-            if ps_file is None and ps_searched is None:
-                ps_file, ps_var, ps_searched = find_ps_companion(netcdf_file, local_var)
-            if ps_file is None:
-                raise FileNotFoundError(
-                    f'no surface-pressure (ps) file found for hybrid-sigma variable {local_var} '
-                    f'in {netcdf_file}.\n'
-                    '  searched:\n    ' + '\n    '.join(ps_searched or []) + '\n'
-                    '  map a ps variable in this MIP table\'s variable list, provide the companion '
-                    '.ps.nc file alongside the input, or set ps_component for the table in the cmor yaml.')
-            fre_logger.info('reading surface pressure %s from %s', ps_var, ps_file)
-            with nc.Dataset(ps_file) as ds_ps:
-                ps = from_ds_get_this(ds_ps, ps_var)
-            if ps is None:
-                raise KeyError(f'surface-pressure variable {ps_var} not found in {ps_file}')
-            if ps.shape[0] != var.shape[0]:
-                raise ValueError(
-                    f'surface-pressure time length {ps.shape[0]} in {ps_file} does not match '
-                    f'{local_var} time length {var.shape[0]} in {netcdf_file}')
-
-            # assign lev_half specifics
-            if vert_dim == 'levhalf':
-                cmor_z = cmor.axis('alternate_hybrid_sigma_half',
-                                   coord_vals=lev[:],
-                                   units=lev_units)
-                ierr_ap = cmor.zfactor(zaxis_id=cmor_z,
-                                       zfactor_name='ap_half',
-                                       axis_ids=[cmor_z, ],
-                                       zfactor_values=ds['ap_bnds'][:],
-                                       units=ds['ap_bnds'].units)
-                ierr_b = cmor.zfactor(zaxis_id=cmor_z,
-                                      zfactor_name='b_half',
-                                      axis_ids=[cmor_z, ],
-                                      zfactor_values=ds['b_bnds'][:],
-                                      units=ds['b_bnds'].units)
-            else:
-                cmor_z = cmor.axis('alternate_hybrid_sigma',
-                                   coord_vals=lev[:],
-                                   units=lev_units,
-                                   cell_bounds=ds[vert_dim + '_bnds'])
-                ierr_ap = cmor.zfactor(zaxis_id=cmor_z,
-                                       zfactor_name='ap',
-                                       axis_ids=[cmor_z, ],
-                                       zfactor_values=ds['ap'][:],
-                                       zfactor_bounds=ds['ap_bnds'][:],
-                                       units=ds['ap'].units)
-                ierr_b = cmor.zfactor(zaxis_id=cmor_z,
-                                      zfactor_name='b',
-                                      axis_ids=[cmor_z, ],
-                                      zfactor_values=ds['b'][:],
-                                      zfactor_bounds=ds['b_bnds'][:],
-                                      units=ds['b'].units)
-
-            fre_logger.info('ierr_ap after calling cmor_zfactor: %s\n', ierr_ap)
-            fre_logger.info('ierr_b after calling cmor_zfactor: %s', ierr_b)
-
-            axis_ids = []
-            if cmor_time is not None:
-                fre_logger.info('appending cmor_time to axis_ids list...')
-                axis_ids.append(cmor_time)
-                fre_logger.info('axis_ids now = %s', axis_ids)
-                # might there need to be a conditional check for tripolar ocean data here as well? TODO
-            if cmor_y is not None:
-                fre_logger.info('appending cmor_y to axis_ids list...')
-                axis_ids.append(cmor_y)
-                fre_logger.info('axis_ids now = %s', axis_ids)
-            if cmor_x is not None:
-                fre_logger.info('appending cmor_x to axis_ids list...')
-                axis_ids.append(cmor_x)
-                fre_logger.info('axis_ids now = %s', axis_ids)
-
-            ips = cmor.zfactor(zaxis_id=cmor_z,
-                               zfactor_name='ps',
-                               axis_ids=axis_ids,
-                               units='Pa')
-            save_ps = True
-
-
-        fre_logger.info('DONE assigning cmor_z')
-
-    cmor_wavelength = None
-    if wavelength_axis is not None:
-        wavelength_dim, wavelength_value = wavelength_axis
-        cmor_wavelength = cmor.axis(wavelength_dim, coord_vals=[wavelength_value], units='nm')
-
-    axes = []
-    if cmor_time is not None:
-        fre_logger.info('appending cmor_time to axes list...')
-        axes.append(cmor_time)
-        fre_logger.info('axes now = %s', axes)
-
-    if cmor_z is not None:
-        fre_logger.info('appending cmor_z to axes list...')
-        axes.append(cmor_z)
-        fre_logger.info('axes now = %s', axes)
-
-    if cmor_wavelength is not None:
-        fre_logger.info('appending cmor_wavelength to axes list...')
-        axes.append(cmor_wavelength)
-        fre_logger.info('axes now = %s', axes)
-
-    if process_tripolar_data:
-        axes.append(cmor_grid)
-    else:
-        if cmor_y is not None:
-            fre_logger.info('appending cmor_y to axes list...')
-            axes.append(cmor_y)
-            fre_logger.info('axes now = %s', axes)
-        if cmor_x is not None:
-            fre_logger.info('appending cmor_x to axes list...')
-            axes.append(cmor_x)
-            fre_logger.info('axes now = %s', axes)
-
-    # read positive/units attribute and create cmor_var
-    if units is None:
-        units = mip_var_cfgs['variable_entry'][variable_key]['units']
-    fre_logger.info('units = %s', units)
-
-    #positive = mip_var_cfgs['variable_entry'][target_var]['positive']
-    if exp_cfg_mip_era == 'CMIP7':
-        positive = mip_var_cfgs['variable_entry'][f'{target_var}_{var_brand}']['positive']
-    else:
-        positive = mip_var_cfgs['variable_entry'][target_var]['positive']
-    fre_logger.info('positive = %s', positive)
-
-    if exp_cfg_mip_era == 'CMIP7':
-        fre_logger.info('cmor.variable call: for cmip7_target_var = %s ', f'{target_var}_{var_brand}')
-
-        cmor_var = cmor.variable(f'{target_var}_{var_brand}', units, axes,
-                                 missing_value = var_missing_val,
-                                 positive = positive)
-        fre_logger.info('DONE cmor.variable call: for cmip7_target_var = %s ',f'{target_var}_{var_brand}')
-
-        # need to add this kind of file opening
-        fre_logger.info('NOW trying to add the cell_measures field from CMIP7_cell_measures.json')
-        with open(f'{Path(json_table_config).parent}/CMIP7_cell_measures.json', 'r', encoding='utf-8') as handle:
-            cell_measures = json.load(handle)['cell_measures']
-
-            # need to add this kind of line
-            fre_logger.debug('setting cell_measures attribute for cmor variable: %s', cmor_var)
-            cmor.set_variable_attribute(
-                cmor_var,
-                'cell_measures',
-                'c',
-                cell_measures.get(
-                    _cmip7_cell_measures_key(
-                        mip_var_cfgs['Header']['table_id'],
-                        target_var,
-                        var_brand,
-                        cmor.get_cur_dataset_attribute('frequency'),
-                        region,
-                    ),
-                    '',
-                ),
-            )
-
-        _set_cmip7_seaice_long_name_override(
-            cmor_var,
-            mip_var_cfgs['Header']['table_id'],
-            target_var,
-            var_brand,
-            cmor.get_cur_dataset_attribute('frequency'),
-            region,
-            json_table_config,
-        )
-
-
-    else:
-        fre_logger.info('cmor.variable call: for target_var = %s ',target_var)
-        cmor_var = cmor.variable(target_var, units, axes,
-                                 missing_value = var_missing_val,
-                                 positive = positive)
-        fre_logger.info('DONE cmor.variable call: for target_var = %s ',target_var)
-
-    # Write the output to disk
-    #fre_logger.debug('var is: %s', var)
-    fre_logger.info('cmor.write call: for var data into cmor_var')
-    cmor.write(cmor_var, var)
-    fre_logger.info('DONE cmor.write call: for var data into cmor_var')
-    if save_ps:
-        fre_logger.info('cmor.write call: for interp-pressure data (ips)')
-        cmor.write(ips, ps, store_with=cmor_var, ntimes_passed=ntimes_passed)
-        fre_logger.info('DONE cmor.write call: for interp-pressure data (ips)')
-
-    fre_logger.info('cmor.close call: for cmor_var')
-    filename = cmor.close(cmor_var, file_name=True, preserve=False)
-    fre_logger.info('DONE cmor.close call: for cmor_var')
-    filename = str( Path(filename).resolve() )
-    fre_logger.info('returned by cmor.close: filename = %s', filename)
-    fre_logger.info('closing netcdf4 dataset... ds')
-    ds.close()
-    fre_logger.info('tearing-down the cmor module instance')
-    cmor.close()
-    fre_logger.info('cmor module instance torn down. logging the output')
-    _pprint_cmor_logfile(cmor_logfile, filename)
+    cmor_var = _define_variable(target, axes.for_variable(horizontal.tripolar is not None),
+                                units=units, missing_value=src.missing_val, region=region)
+    filename = _write_and_close(src, cmor_var, ps_write, time.ntimes, cmor_logfile)
 
     fre_logger.info('-------------------------- END rewrite_netcdf_file_var call -----\n\n')
     return filename
+
+
+@dataclass(frozen=True)
+class _InputStaging:
+    """How a variable's input files are copied for CMOR: reduced, and with any surface-pressure companion."""
+    local_var: str
+    reduce: Optional[str]
+    ps_lookup: Optional[tuple]
+
+    def stage(self, input_file: str, input_dir: str, work_name: str) -> tuple:
+        """
+        Copy an input file, and its surface-pressure companion if any, into ``input_dir`` and reduce the copy.
+
+        :param input_file: Path to the input file.
+        :type input_file: str
+        :param input_dir: Disposable directory for the copies.
+        :type input_dir: str
+        :param work_name: File name of the input file's copy.
+        :type work_name: str
+        :return: ``(nc_file_work, nc_ps_file_work, ps_var, ps_searched)``; see ``rewrite_netcdf_file_var``
+                 for the latter three.
+        :rtype: tuple
+        """
+        nc_file_work = f'{input_dir}/{work_name}'
+
+        fre_logger.info('nc_file_work = %s', nc_file_work)
+        shutil.copy(input_file, nc_file_work)
+        apply_reduce(nc_file_work, self.local_var, self.reduce)
+
+        # if a ps file is found, we'll copy it to the work directory too. time-invariant fields
+        # have no surface-pressure companion
+        nc_ps_file, ps_var, ps_searched = (None, 'ps', None) if self.ps_lookup is None else \
+            find_ps_companion(input_file, self.local_var, *self.ps_lookup)
+        nc_ps_file_work = None
+        if nc_ps_file is not None and Path(nc_ps_file).resolve() != Path(input_file).resolve():
+            nc_ps_file_work = f'{input_dir}/{Path(nc_ps_file).name}'
+            fre_logger.info('nc_ps_file_work = %s', nc_ps_file_work)
+            shutil.copy(nc_ps_file, nc_ps_file_work)
+        return nc_file_work, nc_ps_file_work, ps_var, ps_searched
+
+
+def _relocate_output(local_file_name: str) -> None:
+    """
+    Move a file CMOR wrote under ``CMOR_tmp/``, and its ``.log`` sidecar if any, to its final directory.
+
+    :param local_file_name: Path of the file returned by ``rewrite_netcdf_file_var``.
+    :type local_file_name: str
+    """
+    fre_logger.info('local_file_name = %s', local_file_name)
+    filename = local_file_name.replace('/CMOR_tmp/','/')
+    fre_logger.info('filename = %s', filename)
+
+    # the final output file directory will be...
+    filedir = Path(filename).parent
+    fre_logger.info('FINAL OUTPUT FILE DIR WILL BE filedir = %s', filedir)
+    os.makedirs(filedir, exist_ok=True)
+
+    if Path(local_file_name).resolve() == Path(filename).resolve():
+        # cmor.close(), with create_subdirectories enabled, sometimes writes the output file
+        # directly to its final DRS location (no /CMOR_tmp/ in the returned path) rather than
+        # into the tmp_dir this function expects to relocate from. When that happens the file
+        # is already where it needs to be, and 'mv'-ing it onto itself would just fail.
+        fre_logger.info('cmor already wrote the final output file directly to %s; nothing to move',
+                        filename)
+        return
+
+    fre_logger.info('moving files...\n%s -> %s', local_file_name, filedir)
+    shutil.move(local_file_name, filedir / Path(local_file_name).name)
+
+    try:
+        local_log_name = Path(local_file_name).with_suffix('.log')
+        if local_log_name.exists():
+            shutil.move(local_log_name, filedir / local_log_name.name)
+    except OSError as exc:
+        fre_logger.warning(
+            'could not move cmor_logfile next to cmorized file, but moving on. '
+            'exception was:\nexc = %s',
+            exc,
+        )
+
+
+def _cmorize_one_file(input_file: str, work_name: str, tmp_dir: str, staging: _InputStaging,
+                      rewrite: Callable[..., str]) -> None:
+    """
+    CMORize one input file from a disposable copy, inside ``tmp_dir``, and relocate the output.
+
+    :param input_file: Absolute path to the input file.
+    :type input_file: str
+    :param work_name: File name of the input file's copy.
+    :type work_name: str
+    :param tmp_dir: CMOR's working directory, with a trailing slash; see ``create_tmp_dir``.
+    :type tmp_dir: str
+    :param staging: How the input file is copied, see ``_InputStaging``.
+    :type staging: _InputStaging
+    :param rewrite: Calls ``rewrite_netcdf_file_var`` on the copy, given the per-file keyword arguments.
+    :type rewrite: callable
+    :raises RuntimeError: If ``rewrite_netcdf_file_var`` fails.
+    """
+    # Isolate disposable inputs (including injected statics) from outputs and diagnostics.
+    with TemporaryDirectory(prefix='inputs-', dir=tmp_dir) as input_dir:
+        nc_file_work, nc_ps_file_work, ps_var, ps_searched = staging.stage(input_file, input_dir, work_name)
+
+        # Keep diagnostics outside the disposable input directory, including on failure.
+        cmor_logfile = _cmor_logfile_for_attempt(f'{tmp_dir}{Path(nc_file_work).name}')
+        # CMOR resolves a relative experiment outpath against the working directory in every era.
+        fre_logger.debug('CMOR working directory: %s', tmp_dir)
+        with chdir(tmp_dir):
+            fre_logger.info('calling rewrite_netcdf_file_var')
+            try:
+                local_file_name = rewrite(nc_file_work,
+                                          prev_path=input_file,
+                                          ps_file=nc_ps_file_work,
+                                          ps_var=ps_var,
+                                          ps_searched=ps_searched,
+                                          cmor_logfile=cmor_logfile)
+            except Exception as exc:
+                if Path(cmor_logfile).exists():
+                    fre_logger.info('CMOR logfile for this attempt: %s', cmor_logfile)
+                    _pprint_cmor_logfile(cmor_logfile, None)
+                raise RuntimeError(
+                    'problem with rewrite_netcdf_file_var. '
+                    f'exc={exc}') from exc
+
+        _relocate_output(local_file_name)
 
 
 def cmorize_target_var_files(indir: str = None,
@@ -922,19 +1392,30 @@ def cmorize_target_var_files(indir: str = None,
     skipped_files = []
     found_input = False
 
-    # loop over sets of dates, each one pointing to a file
-    nc_fls = {}
-    for i, iso_datetime in enumerate(iso_datetime_range_arr):
-        # why is nc_fls a filled list/array/object thingy here? see above line
-        if static_file is not None:
-            # every time-invariant variable of the component lives in the one static file
-            nc_fls[i] = static_file
-        else:
-            nc_fls[i] = f'{indir}/{name_of_set}.{iso_datetime}.{local_var}.nc'
+    staging = _InputStaging(local_var, reduce, None if static_file is not None else (ps_source, ps_fallback))
 
-        fre_logger.info('input file = %s', nc_fls[i])
-        if not Path(nc_fls[i]).exists():
-            fre_logger.warning('input file not found, omitting: %s', nc_fls[i])
+    def rewrite(nc_file_work: str, **file_kwargs) -> str:
+        return rewrite_netcdf_file_var(mip_var_cfgs,
+                                       local_var,
+                                       nc_file_work,
+                                       target_var,
+                                       json_exp_config,
+                                       json_table_config,
+                                       **file_kwargs,
+                                       exp_overrides=exp_overrides,
+                                       ocean_statics_file=ocean_statics_file,
+                                       ocean_statics_dir=ocean_statics_dir,
+                                       brand=brand )
+
+    # loop over sets of dates, each one pointing to a file
+    for iso_datetime in iso_datetime_range_arr:
+        # every time-invariant variable of the component lives in the one static file
+        input_file = static_file if static_file is not None else \
+            f'{indir}/{name_of_set}.{iso_datetime}.{local_var}.nc'
+
+        fre_logger.info('input file = %s', input_file)
+        if not Path(input_file).exists():
+            fre_logger.warning('input file not found, omitting: %s', input_file)
             continue
         found_input = True
         if static_file is not None:
@@ -942,99 +1423,21 @@ def cmorize_target_var_files(indir: str = None,
                 if local_var not in static_ds.variables:
                     raise ValueError(f'{local_var} not found in static file {static_file}')
 
-        if not Path(nc_fls[i]).is_absolute():
-            nc_fls[i]=str(Path(nc_fls[i]).resolve())
+        if not Path(input_file).is_absolute():
+            input_file = str(Path(input_file).resolve())
 
         if existing_outputs is not None:
-            prefix = expected_output_prefix(nc_fls[i], local_var, target_var,
+            prefix = expected_output_prefix(input_file, local_var, target_var,
                                             mip_var_cfgs, json_table_config, mip_era, reduce, brand)
             existing_output = find_existing_output(prefix, iso_datetime, existing_outputs)
             if existing_output is not None:
                 fre_logger.info('output already exists, skipping input file %s: %s',
-                                nc_fls[i], existing_output)
-                skipped_files.append(nc_fls[i])
+                                input_file, existing_output)
+                skipped_files.append(input_file)
                 continue
 
-        # Isolate disposable inputs (including injected statics) from outputs and diagnostics.
-        with TemporaryDirectory(prefix='inputs-', dir=tmp_dir) as input_dir:
-            nc_file_work = f'{input_dir}/{name_of_set}.{iso_datetime}.{local_var}.nc'
-
-            fre_logger.info('nc_file_work = %s', nc_file_work)
-            shutil.copy(nc_fls[i], nc_file_work)
-            apply_reduce(nc_file_work, local_var, reduce)
-
-            # if a ps file is found, we'll copy it to the work directory too. time-invariant fields
-            # have no surface-pressure companion
-            nc_ps_file, ps_var, ps_searched = (None, 'ps', None) if static_file is not None else \
-                find_ps_companion(nc_fls[i], local_var, ps_source, ps_fallback)
-            nc_ps_file_work = None
-            if nc_ps_file is not None and Path(nc_ps_file).resolve() != Path(nc_fls[i]).resolve():
-                nc_ps_file_work = f'{input_dir}/{Path(nc_ps_file).name}'
-                fre_logger.info('nc_ps_file_work = %s', nc_ps_file_work)
-                shutil.copy(nc_ps_file, nc_ps_file_work)
-
-            # Keep diagnostics outside the disposable input directory, including on failure.
-            cmor_logfile = _cmor_logfile_for_attempt(f'{tmp_dir}{Path(nc_file_work).name}')
-            # CMOR resolves a relative experiment outpath against the working directory in every era.
-            fre_logger.debug('CMOR working directory: %s', tmp_dir)
-            with chdir(tmp_dir):
-                fre_logger.info('calling rewrite_netcdf_file_var')
-                try:
-                    local_file_name = rewrite_netcdf_file_var(mip_var_cfgs,
-                                                              local_var,
-                                                              nc_file_work,
-                                                              target_var,
-                                                              json_exp_config,
-                                                              json_table_config,
-                                                              prev_path=nc_fls[i],
-                                                              ps_file=nc_ps_file_work,
-                                                              ps_var=ps_var,
-                                                              ps_searched=ps_searched,
-                                                              exp_overrides=exp_overrides,
-                                                              cmor_logfile=cmor_logfile,
-                                                              ocean_statics_file=ocean_statics_file,
-                                                              ocean_statics_dir=ocean_statics_dir,
-                                                              brand=brand )
-                except Exception as exc:
-                    if Path(cmor_logfile).exists():
-                        fre_logger.info('CMOR logfile for this attempt: %s', cmor_logfile)
-                        _pprint_cmor_logfile(cmor_logfile, None)
-                    raise RuntimeError(
-                        'problem with rewrite_netcdf_file_var. '
-                        f'exc={exc}') from exc
-
-            fre_logger.info('local_file_name = %s', local_file_name)
-            filename = local_file_name.replace('/CMOR_tmp/','/')
-            fre_logger.info('filename = %s', filename)
-
-            # the final output file directory will be...
-            filedir = Path(filename).parent
-            fre_logger.info('FINAL OUTPUT FILE DIR WILL BE filedir = %s', filedir)
-            os.makedirs(filedir, exist_ok=True)
-
-            if Path(local_file_name).resolve() == Path(filename).resolve():
-                # cmor.close(), with create_subdirectories enabled, sometimes writes the output file
-                # directly to its final DRS location (no /CMOR_tmp/ in the returned path) rather than
-                # into the tmp_dir this function expects to relocate from. When that happens the file
-                # is already where it needs to be, and 'mv'-ing it onto itself would just fail.
-                fre_logger.info('cmor already wrote the final output file directly to %s; nothing to move',
-                                filename)
-            else:
-                mv_cmd = f'mv {local_file_name} {filedir}'
-                fre_logger.info('moving files...\n%s', mv_cmd)
-                subprocess.run(mv_cmd, shell=True, check=True)
-
-                try:
-                    local_log_name = Path(local_file_name).with_suffix('.log')
-                    if local_log_name.exists():
-                        mv_log_cmd = f"mv {local_log_name} {filedir}"
-                        subprocess.run(mv_log_cmd, shell=True, check=True)
-                except (OSError, subprocess.SubprocessError) as exc:
-                    fre_logger.warning(
-                        'could not move cmor_logfile next to cmorized file, but moving on. '
-                        'exception was:\nexc = %s',
-                        exc,
-                    )
+        _cmorize_one_file(input_file, f'{name_of_set}.{iso_datetime}.{local_var}.nc', tmp_dir,
+                          staging, rewrite)
 
         if run_one_mode:
             fre_logger.warning('run_one_mode is True!!!!')
@@ -1175,16 +1578,6 @@ def cmorize_all_variables_in_dir(vars_to_run: Dict[str, Any],
     return return_status
 
 
-def _brand_selector(name: str, bare_names: Collection[str],
-                    known_brands: set[str]) -> tuple[str, Optional[str]]:
-    """Recognize a user-supplied brand without truncating bare names that contain underscores."""
-    variable, brand = split_cmip7_name(name)
-    if brand is not None and ('-' in brand or
-                              (name.lower() not in bare_names and brand in known_brands)):
-        return variable, brand
-    return name, None
-
-
 def cmor_run_subtool(indir: str = None,
                      json_var_list: str = None,
                      json_table_config: str = None,
@@ -1272,45 +1665,14 @@ def cmor_run_subtool(indir: str = None,
     .. note:: Loads variable mapping and MIP table, filters variables, and orchestrates file processing.
     """
     # CHECK req'd inputs
-    if None in [indir, json_table_config, json_exp_config, outdir]:
-        raise ValueError('the following input arguments are required:\n'
-                         '[indir, json_table_config, json_exp_config, outdir] = \n'
-                        f'[{indir}, {json_table_config}, {json_exp_config}, {outdir}]')
-    if json_var_list is None and not opt_var_name:
-        raise ValueError('json_var_list is required unless opt_var_name is provided')
-    if brand is not None and not opt_var_name:
-        raise ValueError('a brand override requires opt_var_name')
+    check_required_inputs(indir, json_table_config, json_exp_config, outdir)
+    check_var_selection(json_var_list, opt_var_name, brand)
 
     # Resolve before entering CMOR_tmp; these settings do not affect regular lat/lon grids.
-    if ocean_statics_file is not None:
-        ocean_statics_file = str(Path(ocean_statics_file).expanduser().resolve())
-    if ocean_statics_dir is not None:
-        ocean_statics_dir = str(Path(ocean_statics_dir).expanduser().resolve())
+    ocean_statics_file = resolved_path(ocean_statics_file)
+    ocean_statics_dir = resolved_path(ocean_statics_dir)
 
-    # CHECK existence of the exp-specific metadata file
-    if Path(json_exp_config).exists():
-        json_exp_config = str(Path(json_exp_config).resolve())
-    else:
-        raise FileNotFoundError('ERROR: json_exp_config file cannot be opened.\n'
-                               f'json_exp_config = {json_exp_config}')
-
-    # CHECK mip_era entry of exp config exists, needed ?
-    try:
-        exp_cfg_mip_era = get_json_file_data(json_exp_config)['mip_era'].upper()
-    except KeyError as exc:
-        raise KeyError('no mip_era entry in experimental metadata configuration, the file is noncompliant!') from exc
-
-    fre_logger.debug('exp_cfg_mip_era = %s', exp_cfg_mip_era)
-    if brand is not None and exp_cfg_mip_era != 'CMIP7':
-        raise ValueError('a brand override is only supported for CMIP7')
-    if exp_cfg_mip_era not in ['CMIP6', 'CMIP6PLUS', 'CMIP7']:
-        raise ValueError('cmor_mixer only supports CMIP6, CMIP6 Plus, and CMIP7 cases')
-
-    if exp_cfg_mip_era == 'CMIP7':
-        fre_logger.warning('CMIP7 config detected, will be expecting and enforcing variable brands.')
-
-    if exp_cfg_mip_era == 'CMIP6PLUS':
-        fre_logger.warning('CMIP6Plus config detected, will use mip-cmor-tables fork at github.com/ilaflott')
+    json_exp_config, exp_cfg_mip_era = load_exp_mip_era(json_exp_config, brand)
 
     # the run's gridding, calendar and frequency are set on CMOR's dataset for each variable, over the
     # exp config's, rather than written into the exp config file, which other runs may be reading.
@@ -1321,193 +1683,35 @@ def cmor_run_subtool(indir: str = None,
     fre_logger.info('overriding the exp config with %s', exp_overrides)
     warn_overridden_exp_config(get_json_file_data(json_exp_config), exp_overrides, json_exp_config)
 
-
     # open CMOR table config file - need it here for checking the TABLE's variable list
-    json_table_config = str(Path(json_table_config).resolve())
-    fre_logger.info('loading json_table_config = \n%s', json_table_config)
-
-    mip_var_cfgs = get_json_file_data(json_table_config)
-    table_mip_era = mip_var_cfgs.get('Header', {}).get('mip_era')
-    table_name_prefix = Path(json_table_config).stem.split('_', maxsplit=1)[0].upper()
-    if isinstance(table_mip_era, str):
-        table_mip_era = table_mip_era.upper()
-    elif table_name_prefix in ['CMIP6', 'CMIP6PLUS', 'CMIP7', 'MIP']:
-        # CMIP6Plus tables (PCMDI/mip-cmor-tables) are named MIP_<table>.json, so the bare
-        # 'MIP' prefix identifies a CMIP6Plus table set.
-        table_mip_era = 'CMIP6PLUS' if table_name_prefix == 'MIP' else table_name_prefix
-
-    if table_mip_era is not None and table_mip_era != exp_cfg_mip_era:
-        raise ValueError(
-            'mip_era mismatch between experiment config and MIP table.\n'
-            f'  experiment mip_era: {exp_cfg_mip_era}\n'
-            f'  table format detected in {json_table_config}: {table_mip_era}\n'
-            '  supply a MIP table that matches the experiment mip_era.')
+    json_table_config, mip_var_cfgs = load_mip_table(json_table_config, exp_cfg_mip_era)
 
     # CHECK the exp config against the CV before any CMORization work happens, with the overrides
     # above applied so it sees what CMOR will actually see -- the cmor yaml's gridding block can
     # blank out fields the user filled in.
     check_exp_config_required_attributes(json_exp_config, json_table_config, exp_overrides)
-    mip_fullvar_list = mip_var_cfgs['variable_entry'].keys()
-    fre_logger.ddebug('the following variables were read from the table: %s', mip_fullvar_list)
-
-    # Make the table's unbranded variable names and known brand suffixes.
-    known_brands = set()
-    if exp_cfg_mip_era == 'CMIP7':
-        fre_logger.warning('cmip7 capabilities in-development now. extracting brands from variables '
-                           'within MIP cmor table configs')
-        mip_names_and_brands = [split_cmip7_name(var) for var in mip_fullvar_list]
-        mip_var_list = dict.fromkeys(name for name, _ in mip_names_and_brands)
-        known_brands = {suffix for _, suffix in mip_names_and_brands if suffix is not None}
-    else:
-        mip_var_list = dict.fromkeys(mip_fullvar_list)
-
-    fre_logger.ddebug('list of table variables we will process = \n %s', mip_var_list)
-    if known_brands:
-        fre_logger.ddebug('the following brands were extracted from the variables: %s', known_brands)
+    mip_var_list, known_brands = table_variables(mip_var_cfgs, exp_cfg_mip_era)
     mip_var_by_lower = {mip_var.lower(): mip_var for mip_var in mip_var_list}
-
-    # open USER input variable list, no brands required regardless of CMIP6/7
-    # these are largely for targeting GFDL's input files and reading them
-    if json_var_list is None:
-        raw_var_list = {}
-        fre_logger.debug('no json_var_list provided; using opt_var_name as the variable mapping')
-    else:
-        json_var_list = str(Path(json_var_list).resolve())
-        fre_logger.debug('loading json_var_list = \n%s', json_var_list)
-        raw_var_list = get_json_file_data(json_var_list)
-        fre_logger.debug('var_list is = \n %s', raw_var_list)
-
-    # A value names the MIP target (with or without a brand) and may include a reduction.
-    var_list, var_reduce, listed_brands = {}, {}, {}
-    for local_var, value in raw_var_list.items():
-        try:
-            name, reduce = parse_varlist_value(value)
-        except ValueError as exc:
-            raise ValueError(f'invalid entry for {local_var} in {json_var_list}: {exc}') from exc
-        var_list[local_var], suffix = _brand_selector(name, mip_var_by_lower.keys(), known_brands)
-        if suffix is not None:
-            listed_brands[local_var] = suffix
-        if reduce is not None:
-            var_reduce[local_var] = reduce
+    var_list = load_var_list(json_var_list, mip_var_by_lower.keys(), known_brands)
 
     # CHECK that the user's input variables make sense against those in the targeted table
     # if the check(s) pass, the final list of variables to run is stored in vars_to_run
-    vars_to_run = {}
-    var_brands = {}
     if opt_var_name:
-        bare_names = ({local.lower() for local in var_list} if json_var_list is not None
-                      else mip_var_by_lower.keys())
-        opt_var_name, inline_brand = _brand_selector(opt_var_name, bare_names, known_brands)
-        if json_var_list is not None:
-            local_matches = [local_var for local_var in var_list
-                             if local_var.lower() == opt_var_name.lower()]
-            if not local_matches:
-                raise ValueError(f'opt_var_name {opt_var_name!r} is not in the provided variable list')
-            if len(local_matches) > 1:
-                raise ValueError(f'opt_var_name {opt_var_name!r} matches multiple variable-list entries')
-            local_var = local_matches[0]
-            mapped_target = var_list[local_var]
-        else:
-            local_var = opt_var_name
-            mapped_target = opt_var_name
-
-        selected_brands = {choice for choice in (brand, inline_brand, listed_brands.get(local_var))
-                           if choice is not None}
-        if len(selected_brands) > 1:
-            raise ValueError(f'conflicting CMIP7 brands for {local_var!r}: {", ".join(sorted(selected_brands))}')
-        if selected_brands:
-            var_brands[local_var] = selected_brands.pop()
-        target_var = mip_var_by_lower.get(mapped_target.lower())
-        if target_var is None and local_var not in var_brands:
-            raise ValueError(f'opt_var_name {opt_var_name!r} maps to {mapped_target!r}, '
-                             'which is not contained in the target MIP table')
-        vars_to_run[local_var] = target_var or mapped_target
+        vars_to_run, var_brands = select_opt_var(opt_var_name, brand, var_list, mip_var_by_lower, known_brands)
     else:
-        for local_var, target_var in var_list.items():
-            if local_var in listed_brands:
-                var_brands[local_var] = listed_brands[local_var]
-            elif target_var not in mip_var_list:
-                fre_logger.warning('skipping local_var = %s /\n'
-                                   'target_var = %s\n'
-                                   'target_var not found in CMOR variable group', local_var, target_var)
-                continue
+        vars_to_run, var_brands = select_listed_vars(var_list, mip_var_list)
+    check_vars_to_run(vars_to_run, var_brands, var_list.reduce, mip_var_cfgs=mip_var_cfgs,
+                       exp_cfg_mip_era=exp_cfg_mip_era, json_table_config=json_table_config)
 
-            vars_to_run[local_var] = target_var
-
-    if var_brands and exp_cfg_mip_era != 'CMIP7':
-        raise ValueError('a brand override is only supported for CMIP7')
-    for local_var, selected_brand in var_brands.items():
-        cmip7_brand_entry(mip_var_cfgs, vars_to_run[local_var], selected_brand)
-    for target_var in vars_to_run.values():
-        fre_logger.info('%s found in %s', target_var, Path(json_table_config).name)
-
-    if var_reduce:
-        fre_logger.info('reduce methods: %s', var_reduce)
-    fre_logger.info('vars_to_run = %s', vars_to_run)
-
-    # CHECK that there's at least one variable to run after comparing use inputs vars to MIP config input vars
-    if len(vars_to_run) < 1:
-        raise ValueError('runnable variable list is of length 0 '
-                         'this means no variables in input variable list are in '
-                         'the mip table configuration, so there\'s nothing to process!')
-    # a FRE static file instead of a directory: all variables are read from it, and are time-invariant
-    static_file = None
-    if Path(indir).is_file():
-        if not is_static_file(indir):
-            raise ValueError(f'indir must be a directory, or a FRE static file named '
-                             f'<component>.static.nc, got the file {indir}')
-        static_file = str(Path(indir).resolve())
-        indir = str(Path(static_file).parent)
-        fre_logger.info('indir is the static file %s, CMORizing its time-invariant variables', static_file)
-        if start is not None or stop is not None:
-            fre_logger.info('start = %s / stop = %s do not apply to static file %s, ignoring',
-                            start, stop, static_file)
-
-    # if the table maps a ps variable, CMORize it first and use it as the surface-pressure
-    # companion for the table's hybrid-sigma variables. the user is responsible for the mapping.
-    if static_file is None and table_declares_ps(mip_var_cfgs):
-        ps_local_vars = [
-            local_var for local_var, target in var_list.items()
-            if target == 'ps' and (local_var not in listed_brands or
-                                   f'ps_{listed_brands[local_var]}' in mip_fullvar_list)
-        ]
-        if ps_source is None and ps_local_vars:
-            if len(ps_local_vars) > 1:
-                fre_logger.warning('multiple local variables map to ps: %s, using %s',
-                                   ps_local_vars, ps_local_vars[0])
-            ps_source = {'indir': str(indir), 'local_var': ps_local_vars[0]}
-        vars_to_run = dict(sorted(vars_to_run.items(), key=lambda item: item[1] != 'ps'))
+    static_file, indir = resolve_static_input(indir, start, stop)
+    if static_file is None:
+        vars_to_run, ps_source = ps_first(vars_to_run, var_list, mip_var_cfgs, ps_source, indir)
     if ps_source is not None:
         fre_logger.info('using table-mapped ps variable %s in %s as the surface-pressure companion',
                         ps_source['local_var'], ps_source['indir'])
 
     fre_logger.info('runnable variable list formed, it is vars_to_run=\n%s', vars_to_run)
-
-    if static_file is not None:
-        # name_of_set == component label
-        name_of_set = Path(static_file).name.split('.')[0]
-        iso_datetime_range_arr = [STATIC_ISO_DATETIME]
-    else:
-        # make list of target files within targeted indir here
-        # examine input directory to obtain a list of input file targets
-        fre_logger.info('indir = %s', indir)
-        indir_filenames = glob.glob(f'{indir}/*.nc')
-        indir_filenames.sort()
-        if len(indir_filenames) == 0:
-            raise ValueError(f'no files in input target directory = indir = \n{indir}')
-        fre_logger.debug('found %s filenames', len(indir_filenames))
-
-        # name_of_set == component label
-        name_of_set = Path(indir_filenames[0]).name.split('.')[0]
-
-        # make list of iso-datetimes here
-        iso_datetime_range_arr = []
-        get_iso_datetime_ranges(indir_filenames, iso_datetime_range_arr, start, stop)
-        fre_logger.info('\nfound iso datetimes = %s', iso_datetime_range_arr)
-
-        # no longer needed.
-        del indir_filenames
-    fre_logger.info('setting name_of_set = %s', name_of_set)
+    name_of_set, iso_datetime_range_arr = input_file_set(indir, static_file, start, stop)
 
     existing_outputs = None
     if skip_existing:
@@ -1520,7 +1724,7 @@ def cmor_run_subtool(indir: str = None,
                                          indir, iso_datetime_range_arr, name_of_set, json_exp_config,
                                          outdir, mip_var_cfgs, json_table_config, run_one_mode,
                                          ps_source=ps_source, ps_fallback=ps_fallback,
-                                         existing_outputs=existing_outputs, var_reduce=var_reduce,
+                                         existing_outputs=existing_outputs, var_reduce=var_list.reduce,
                                          static_file=static_file, exp_overrides=exp_overrides,
                                          ocean_statics_file=ocean_statics_file,
                                          ocean_statics_dir=ocean_statics_dir,

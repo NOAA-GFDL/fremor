@@ -13,14 +13,14 @@ import pytest
 import yaml
 from netCDF4 import Dataset
 
-from fremor import cmor_config, cmor_run_subtool
-from fremor.cmor_check import cmor_check_subtool
+from fremor import _archive, cmor_config, cmor_run_subtool
+from fremor.check import cmor_check_subtool
 from fremor.cmor_config import cmor_config_subtool
 from fremor.cmor_finder import make_static_varlist
 from fremor.cmor_helpers import ( component_input_path, conv_mip_to_bronx_freq, filter_brands,
                                   get_json_file_data, is_static_component, is_static_file,
                                   resolve_named_ps_source, static_file_path, static_file_variables )
-from fremor.cmor_map import MapApp, MapSession
+from fremor.map import MapApp, MapSession
 from fremor.cmor_mixer import STATIC_ISO_DATETIME, find_existing_output
 from fremor.cmor_stage import collect_stage_files
 from fremor.cmor_yamler import cmor_yaml_subtool
@@ -248,8 +248,8 @@ def test_config_freq_static_recalls_static_files_once(tmp_path, static_tree, mon
     land_static = _write_static_nc(pp_dir / 'land' / 'land.static.nc')
     (pp_dir / 'atmos').mkdir()   # no static file, nothing to recall
     calls = []
-    monkeypatch.setattr(cmor_config.shutil, 'which', lambda name: f'/usr/bin/{name}')
-    monkeypatch.setattr(cmor_config.subprocess, 'run', lambda cmd, check: calls.append(cmd))
+    monkeypatch.setattr(_archive.shutil, 'which', lambda name: f'/usr/bin/{name}')
+    monkeypatch.setattr(_archive.subprocess, 'run', lambda cmd, check: calls.append(cmd))
 
     varlist = _run_static_config(tmp_path, pp_dir, tables_dir, dmget_bin='mydmget')
 
@@ -262,8 +262,8 @@ def test_config_freq_static_dmget_failure_warns(tmp_path, static_tree, monkeypat
     pp_dir, tables_dir, _ = static_tree
     def failing_run(cmd, check):
         raise subprocess.CalledProcessError(1, cmd)
-    monkeypatch.setattr(cmor_config.shutil, 'which', lambda name: f'/usr/bin/{name}')
-    monkeypatch.setattr(cmor_config.subprocess, 'run', failing_run)
+    monkeypatch.setattr(_archive.shutil, 'which', lambda name: f'/usr/bin/{name}')
+    monkeypatch.setattr(_archive.subprocess, 'run', failing_run)
 
     with caplog.at_level('WARNING'):
         varlist = _run_static_config(tmp_path, pp_dir, tables_dir)
@@ -276,8 +276,8 @@ def test_config_freq_static_without_dmget(tmp_path, static_tree, monkeypatch): #
     ''' without a dmget executable, nothing is recalled and the static files are read directly '''
     pp_dir, tables_dir, _ = static_tree
     calls = []
-    monkeypatch.setattr(cmor_config.shutil, 'which', lambda name: None)
-    monkeypatch.setattr(cmor_config.subprocess, 'run', lambda cmd, check: calls.append(cmd))
+    monkeypatch.setattr(_archive.shutil, 'which', lambda name: None)
+    monkeypatch.setattr(_archive.subprocess, 'run', lambda cmd, check: calls.append(cmd))
 
     varlist = _run_static_config(tmp_path, pp_dir, tables_dir)
 

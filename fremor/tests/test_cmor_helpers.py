@@ -14,7 +14,7 @@ import pytest
 import netCDF4
 import cmor
 
-from fremor import cmor_helpers
+from fremor import statics
 from fremor.cmor_constants import CMOR_EXIT_CTL, CMOR_EXIT_CTL_BY_ERA
 from fremor.cmor_helpers import ( find_statics_file, print_data_minmax, variable_grid_label,
                                   find_gold_ocean_statics_file,
@@ -82,8 +82,8 @@ _GOLD_OCEAN_FILE_STUB = 'OM5_025/ocean_mosaic/ocean_static.nc'
 
 def _patch_gold_archive(monkeypatch, archive_root):
     ''' redirect only the archive location and gold-file path constants '''
-    monkeypatch.setattr(cmor_helpers, 'ARCHIVE_GOLD_DATA_DIR', str(archive_root))
-    monkeypatch.setattr(cmor_helpers, 'CMIP7_GOLD_OCEAN_FILE_STUB', _GOLD_OCEAN_FILE_STUB)
+    monkeypatch.setattr(statics, 'ARCHIVE_GOLD_DATA_DIR', str(archive_root))
+    monkeypatch.setattr(statics, 'CMIP7_GOLD_OCEAN_FILE_STUB', _GOLD_OCEAN_FILE_STUB)
 
 
 def test_find_gold_ocean_statics_file_none_arg(tmp_path, monkeypatch, caplog):
@@ -94,7 +94,7 @@ def test_find_gold_ocean_statics_file_none_arg(tmp_path, monkeypatch, caplog):
     archive_file.touch()
     _patch_gold_archive(monkeypatch, archive_root)
 
-    with caplog.at_level('WARNING', logger='fremor.cmor_helpers'):
+    with caplog.at_level('WARNING', logger='fremor.statics'):
         result = find_gold_ocean_statics_file(put_copy_here=None)
 
     assert result is None
@@ -108,7 +108,7 @@ def test_find_gold_ocean_statics_file_archive_missing(tmp_path, monkeypatch, cap
     _patch_gold_archive(monkeypatch, archive_root)
     staging_dir = tmp_path / 'staging'
 
-    with caplog.at_level('WARNING', logger='fremor.cmor_helpers'):
+    with caplog.at_level('WARNING', logger='fremor.statics'):
         result = find_gold_ocean_statics_file(put_copy_here=str(staging_dir))
 
     assert result is None
@@ -131,7 +131,7 @@ def test_find_gold_ocean_statics_file_copies_and_reuses_archive_file(tmp_path, m
     assert copied_file == str(expected_file)
     assert expected_file.read_bytes() == b'gold ocean statics'
 
-    with caplog.at_level('WARNING', logger='fremor.cmor_helpers'):
+    with caplog.at_level('WARNING', logger='fremor.statics'):
         reused_file = find_gold_ocean_statics_file(put_copy_here=str(staging_dir))
 
     assert reused_file == copied_file
@@ -174,7 +174,7 @@ def test_find_gold_ocean_statics_file_reports_copy_failure(tmp_path, monkeypatch
         Path(destination).write_bytes(b'partial')
         raise PermissionError('copy failed')
 
-    monkeypatch.setattr(cmor_helpers.shutil, 'copy2', fail_copy)
+    monkeypatch.setattr(statics.shutil, 'copy2', fail_copy)
     with pytest.raises(PermissionError, match='copy failed'):
         find_gold_ocean_statics_file(put_copy_here=str(staging_dir))
 
@@ -632,7 +632,7 @@ def test_get_vertical_dimension_landuse():
 def test_from_ds_get_this_missing_optional_coordinate(tmp_path, caplog, var_name):
     """Expected missing coordinates keep their message without an ERROR or traceback."""
     with netCDF4.Dataset(tmp_path / 'input.nc', 'w') as ds:
-        with caplog.at_level('INFO', logger='fremor.cmor_helpers'):
+        with caplog.at_level('INFO', logger='fremor.netcdf_utils'):
             assert from_ds_get_this(ds, var_name) is None
     assert f'{var_name} not found' in caplog.text
     assert len(caplog.records) == 1
@@ -834,7 +834,7 @@ def test_find_ps_companion_warns_and_uses_first_duplicate_source(tmp_path, caplo
     first.touch()
     second.touch()
 
-    with caplog.at_level('WARNING', logger='fremor.cmor_helpers'):
+    with caplog.at_level('WARNING', logger='fremor.ps_companion'):
         ps_file, ps_var, searched = find_ps_companion(
             input_file, 'tas', ps_source={'indir': str(ps_dir), 'local_var': 'ps_local'})
 
@@ -1062,7 +1062,7 @@ def test_resolve_mip_era_table_resource_skips_unreadable_candidate(tmp_path, cap
     table.write_text('{}', encoding='utf-8')
     (table_dir / 'CMIP6_grids.json').write_text('{invalid json', encoding='utf-8')
 
-    with caplog.at_level('WARNING', logger='fremor.cmor_helpers'):
+    with caplog.at_level('WARNING', logger='fremor.mip_tables'):
         with pytest.raises(FileNotFoundError, match='found but unusable'):
             resolve_mip_era_table_resource(str(table), 'CMIP6', 'grids')
 
@@ -1074,7 +1074,7 @@ def test_create_tmp_dir_logs_missing_exp_outpath(tmp_path, caplog):
     exp_config = tmp_path / 'exp.json'
     exp_config.write_text('{}', encoding='utf-8')
 
-    with caplog.at_level('WARNING', logger='fremor.cmor_helpers'):
+    with caplog.at_level('WARNING', logger='fremor.pp_layout'):
         result = create_tmp_dir(str(tmp_path), str(exp_config))
 
     assert Path(result).is_dir()
@@ -1089,7 +1089,7 @@ def test_create_tmp_dir_continues_when_exp_subdirectory_cannot_be_created(tmp_pa
     tmp_dir.mkdir()
     (tmp_dir / 'blocker').touch()
 
-    with caplog.at_level('INFO', logger='fremor.cmor_helpers'):
+    with caplog.at_level('INFO', logger='fremor.pp_layout'):
         result = create_tmp_dir(str(tmp_path), str(exp_config))
 
     assert result == str(tmp_dir.resolve())

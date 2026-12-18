@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Optional
 
 from .cmor_constants import CMOR_PROVIDED_GLOBAL_ATTRIBUTES
-from .cmor_helpers import get_json_file_data
+from ._io import get_json_file_data
 
 fre_logger = logging.getLogger(__name__)
 
@@ -95,7 +95,7 @@ def check_exp_config_required_attributes( json_exp_config: str,
     :param json_table_config: Path to the MIP table CMOR will load, used to locate the CV.
     :type json_table_config: str
     :param overrides: Attributes the run sets on CMOR's dataset over the experiment config's,
-        see ``cmor_helpers.exp_config_overrides``.
+        see ``exp_config.exp_config_overrides``.
     :type overrides: dict, optional
     :raises ValueError: If any required attribute is missing or left blank.
     :return: None

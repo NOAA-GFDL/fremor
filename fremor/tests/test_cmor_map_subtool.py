@@ -1,5 +1,5 @@
 '''
-tests for fremor.cmor_map
+tests for fremor.map
 '''
 
 import json
@@ -15,30 +15,24 @@ from netCDF4 import Dataset
 from textual.widgets import Input
 from textual.worker import WorkerCancelled
 
-from fremor.cmor_map import (
-    MapApp,
-    MapSession,
-    ReduceScreen,
-    TableSettingsScreen,
-    _discover_chunks,
-    _discover_freqs,
-    _discover_nc_files,
-    _discover_pp_components,
-    _find_ncinfo_bin,
-    _format_table_settings,
-    _format_preview_text,
-    _is_zonal_mean,
-    _format_variable_detail,
-    _format_year_coverage,
-    _group_pp_files_by_variable,
+from fremor.map import MapApp, MapSession, cmor_map_subtool
+from fremor.map.discovery import (
     _inspect_nc_variable,
     _local_var_name_from_nc_path,
     _merge_year_ranges,
     _ncinfo_preview,
-    _preview_nc_file,
-    _read_exp_grid,
-    cmor_map_subtool,
+    discover_chunks,
+    discover_freqs,
+    discover_nc_files,
+    discover_pp_components,
+    find_ncinfo_bin,
+    format_year_coverage,
+    group_pp_files_by_variable,
+    preview_nc_file,
 )
+from fremor.map.formatting import format_preview_text, format_variable_detail, is_zonal_mean
+from fremor.map.screens import ReduceScreen, TableSettingsScreen
+from fremor.map.table_settings import format_table_settings, read_exp_grid
 from fremor.tests._cmor_test_helpers import (
     component_entry as _component_entry,
     minimal_cmor_yaml_doc,
@@ -84,10 +78,10 @@ def test_discover_pp_components(temp_dir): # pylint: disable=redefined-outer-nam
     (pp_dir / 'foo.json').parent.mkdir(parents=True, exist_ok=True)
     (pp_dir / 'foo.json').touch()
 
-    components = _discover_pp_components(str(pp_dir))
+    components = discover_pp_components(str(pp_dir))
     assert sorted(Path(c).name for c in components) == ['atmos', 'ocean_monthly']
 
-    filtered = _discover_pp_components(str(pp_dir), 'ocean*')
+    filtered = discover_pp_components(str(pp_dir), 'ocean*')
     assert [Path(c).name for c in filtered] == ['ocean_monthly']
 
 
@@ -101,10 +95,10 @@ def test_discover_freqs_and_chunks_and_nc_files(temp_dir): # pylint: disable=red
     nc_path = ts_dir / 'ocean_monthly.000101-000512.sos.nc'
     _write_nc_file(nc_path, 'sos')
 
-    assert _discover_freqs(str(component_dir)) == ['monthly']
-    assert _discover_chunks(str(component_dir), 'annual') == []
-    assert _discover_chunks(str(component_dir), 'monthly') == ['5yr']
-    files = _discover_nc_files(str(component_dir), 'monthly', '5yr')
+    assert discover_freqs(str(component_dir)) == ['monthly']
+    assert discover_chunks(str(component_dir), 'annual') == []
+    assert discover_chunks(str(component_dir), 'monthly') == ['5yr']
+    files = discover_nc_files(str(component_dir), 'monthly', '5yr')
     assert files == [str(nc_path)]
 
 
@@ -112,7 +106,7 @@ def test_discover_freqs_no_ts_dir(temp_dir): # pylint: disable=redefined-outer-n
     ''' a component with no ts/ dir yields no freqs '''
     component_dir = Path(temp_dir) / 'land'
     (component_dir / 'av').mkdir(parents=True)
-    assert _discover_freqs(str(component_dir)) == []
+    assert discover_freqs(str(component_dir)) == []
 
 
 def test_local_var_name_from_nc_path():
@@ -134,11 +128,11 @@ def test_merge_year_ranges_contiguous_and_gapped():
 
 def test_format_year_coverage():
     ''' compact 'Y1-Y2[,Y3-Y4...]' rendering, including the single-year and no-range cases '''
-    assert _format_year_coverage([(y, y) for y in range(1979, 2022) if y != 2019]) == \
+    assert format_year_coverage([(y, y) for y in range(1979, 2022) if y != 2019]) == \
         '1979-2018,2020-2021'
-    assert _format_year_coverage([(1979, 2021)]) == '1979-2021'
-    assert _format_year_coverage([(2000, 2000)]) == '2000'
-    assert _format_year_coverage([]) == 'period unknown'
+    assert format_year_coverage([(1979, 2021)]) == '1979-2021'
+    assert format_year_coverage([(2000, 2000)]) == '2000'
+    assert format_year_coverage([]) == 'period unknown'
 
 
 def test_group_pp_files_by_variable():
@@ -148,7 +142,7 @@ def test_group_pp_files_by_variable():
         'atmos.198001-198012.tas.nc',
         'atmos.197901-198012.pr.nc',
     ]
-    grouped = _group_pp_files_by_variable(nc_paths)
+    grouped = group_pp_files_by_variable(nc_paths)
     assert set(grouped) == {'tas', 'pr'}
     assert grouped['tas'] == [
         ('atmos.197901-197912.tas.nc', (1979, 1979)),
@@ -188,13 +182,13 @@ def test_inspect_nc_variable_missing_file(temp_dir): # pylint: disable=redefined
 def test_find_ncinfo_bin_explicit_path_wins(temp_dir): # pylint: disable=redefined-outer-name
     ''' an explicit ncinfo_bin is used as-is, without consulting PATH '''
     fake_bin = str(Path(temp_dir) / 'ncinfo')
-    assert _find_ncinfo_bin(fake_bin) == fake_bin
+    assert find_ncinfo_bin(fake_bin) == fake_bin
 
 
 def test_find_ncinfo_bin_not_found(monkeypatch):
     ''' with no explicit path and nothing on PATH, resolution returns None '''
     monkeypatch.setattr('shutil.which', lambda _: None)
-    assert _find_ncinfo_bin() is None
+    assert find_ncinfo_bin() is None
 
 
 def test_ncinfo_preview_happy_path(temp_dir): # pylint: disable=redefined-outer-name
@@ -241,7 +235,7 @@ def test_preview_nc_file_prefers_ncinfo(temp_dir): # pylint: disable=redefined-o
         Path(temp_dir) / 'ncinfo',
         '[{"name": "sos", "type": "float", "dims": ["time"], "attributes": []}]'
     )
-    source, data = _preview_nc_file(str(nc_path), 'sos', ncinfo_bin=script)
+    source, data = preview_nc_file(str(nc_path), 'sos', ncinfo_bin=script)
     assert source == 'ncinfo'
     assert data['name'] == 'sos'
 
@@ -252,7 +246,7 @@ def test_preview_nc_file_falls_back_to_netcdf4(temp_dir, monkeypatch): # pylint:
     nc_path = Path(temp_dir) / 'test.nc'
     _write_nc_file(nc_path, 'sos', units='psu')
 
-    source, data = _preview_nc_file(str(nc_path), 'sos', ncinfo_bin=None)
+    source, data = preview_nc_file(str(nc_path), 'sos', ncinfo_bin=None)
     assert source == 'netcdf4'
     assert data['units'] == 'psu'
 
@@ -260,7 +254,7 @@ def test_preview_nc_file_falls_back_to_netcdf4(temp_dir, monkeypatch): # pylint:
 def test_preview_nc_file_none_available(temp_dir, monkeypatch): # pylint: disable=redefined-outer-name
     ''' with neither ncinfo nor a valid file, source is 'none' '''
     monkeypatch.setattr('shutil.which', lambda _: None)
-    source, data = _preview_nc_file(str(Path(temp_dir) / 'does_not_exist.nc'), 'sos', ncinfo_bin=None)
+    source, data = preview_nc_file(str(Path(temp_dir) / 'does_not_exist.nc'), 'sos', ncinfo_bin=None)
     assert source == 'none'
     assert data == {}
 
@@ -689,25 +683,25 @@ def test_mapsession_usage_count_reflects_staged_edits(temp_dir): # pylint: disab
 
 # ── selected-CMIP-variable box formatting ───────────────────────────────────
 def test_format_previewtext():
-    ''' various returns of _format_preview_text '''
-    assert _format_preview_text(
+    ''' various returns of format_preview_text '''
+    assert format_preview_text(
         local_var_name='foo', source='none', data={},
     ) == 'no preview available for variable "foo"'
-    assert _format_preview_text(
+    assert format_preview_text(
         local_var_name='foo', source='ncinfo', data={},
     ) == '[ncinfo] foo\ntype=None dims=()'
-    assert _format_preview_text(
+    assert format_preview_text(
         local_var_name='foo',
         source='ncinfo',
         data={'attributes': [{'name': 'some_attr'}, {'value': 'some_value'}]},
     ) == '[ncinfo] foo\ntype=None dims=()\n  some_attr: None\n  None: some_value'
 
 def test_read_exp_grid(temp_dir, caplog):
-    ''' error condition for _read_exp_grid'''
+    ''' error condition for read_exp_grid'''
     fake_exp_json_path =  Path(temp_dir) / 'foo_exp.json'
     fake_exp_json_path.touch()
     with caplog.at_level(logging.WARNING):
-        assert _read_exp_grid(str(fake_exp_json_path)) == {}
+        assert read_exp_grid(str(fake_exp_json_path)) == {}
     assert f'ERROR: json file at {fake_exp_json_path} likely has a syntax error' in caplog.messages
     assert f'could not read exp_json {fake_exp_json_path}: Expecting value: line 1 column 1 (char 0)' in caplog.messages
 
@@ -1539,7 +1533,7 @@ async def test_map_app_quit_requires_confirmation_with_pending_changes(temp_dir)
 def test_format_variable_detail_single_entry():
     ''' a plain CMIP6-style single entry is rendered attr: value, one per line, in the
     fixed display order, skipping absent/empty attrs and any attr not in that allowlist '''
-    text = _format_variable_detail('tas', {'tas': {
+    text = format_variable_detail('tas', {'tas': {
         'long_name': 'Near-Surface Air Temperature',
         'units': 'K',
         'standard_name': 'air_temperature',
@@ -1556,13 +1550,13 @@ def test_format_variable_detail_single_entry():
 def test_format_variable_detail_no_definitions():
     ''' an empty definitions dict (var not found in the table) shows a clear message
     instead of a blank box '''
-    assert _format_variable_detail('nope', {}) == 'no MIP table definition found for "nope"'
+    assert format_variable_detail('nope', {}) == 'no MIP table definition found for "nope"'
 
 
 def test_format_variable_detail_multiple_brands():
     ''' a CMIP7 variable with more than one matching variable_entry key (brand) gets each
     brand rendered as its own labeled section '''
-    text = _format_variable_detail('pr', {
+    text = format_variable_detail('pr', {
         'pr_tavg-h2m-hxy-u': {'long_name': 'Precipitation', 'units': 'kg m-2 s-1'},
         'pr_tpt': {'long_name': 'Precipitation (instantaneous)', 'units': 'kg m-2 s-1'},
     })
@@ -2437,15 +2431,15 @@ def test_mapsession_table_ps_info(temp_dir): # pylint: disable=redefined-outer-n
 def test_format_table_settings():
     ''' grid values or their experiment-config fallback, and the three ps sources in order '''
     exp_grid = {'grid_label': 'gr1', 'grid_desc': 'a grid', 'nom_res': '100 km'}
-    text = _format_table_settings('Amon', _settings(**_GRID_GN), exp_grid,
-                                  {'declares_ps': True, 'sources': [('atmos', 'ps')]}, 'monthly')
+    text = format_table_settings('Amon', _settings(**_GRID_GN), exp_grid,
+                                 {'declares_ps': True, 'sources': [('atmos', 'ps')]}, 'monthly')
     assert 'Amon  (freq=monthly)' in text
     assert 'grid_label: gn' in text and 'nom_res: 100 km' in text
     assert '1. table ps: mapped from atmos:ps' in text
     assert '3. ps_component: not set' in text
 
-    text = _format_table_settings('APmonLev', _settings(ps_component='atmos'), exp_grid,
-                                  {'declares_ps': False, 'sources': []})
+    text = format_table_settings('APmonLev', _settings(ps_component='atmos'), exp_grid,
+                                 {'declares_ps': False, 'sources': []})
     assert "not set -- CMOR uses the experiment config's" in text
     assert 'grid_label: gr1  (exp_json grid_label)' in text
     assert '1. table ps: no ps entry in this table' in text
@@ -2621,12 +2615,12 @@ def test_is_zonal_mean(temp_dir): # pylint: disable=redefined-outer-name
     ''' zonal means have latitude but no longitude in every definition '''
     yamlfile, _ = _zonal_fixture(temp_dir)
     session = MapSession(yamlfile)
-    assert _is_zonal_mean(session.variable_definitions('AmonZ', 'ta'))
-    assert not _is_zonal_mean(session.variable_definitions('AmonZ', 'tas'))
-    assert not _is_zonal_mean(session.variable_definitions('AmonZ', 'nope'))
-    assert not _is_zonal_mean({'ta_tavg-p39-hy-air': {'dimensions': ['latitude', 'plev39', 'time']},
-                               'ta_tavg-p19-hxy-air': {'dimensions': ['longitude', 'latitude',
-                                                                      'plev19', 'time']}})
+    assert is_zonal_mean(session.variable_definitions('AmonZ', 'ta'))
+    assert not is_zonal_mean(session.variable_definitions('AmonZ', 'tas'))
+    assert not is_zonal_mean(session.variable_definitions('AmonZ', 'nope'))
+    assert not is_zonal_mean({'ta_tavg-p39-hy-air': {'dimensions': ['latitude', 'plev39', 'time']},
+                              'ta_tavg-p19-hxy-air': {'dimensions': ['longitude', 'latitude',
+                                                                     'plev19', 'time']}})
 
 
 @pytest.mark.asyncio
@@ -2737,7 +2731,7 @@ def _cmip7_brand_fixture(root_dir, monkeypatch, aer_mapped=True):
     from a lat-lon atmos pp file and (if aer_mapped) a zonal-mean atmos_aer one. The pp files
     count as staged: a just-written file can briefly have fewer allocated blocks than its
     size, which the stat-based staging heuristic reads as offline. '''
-    monkeypatch.setattr('fremor.cmor_check._file_is_offline', lambda path, dmls_bin=None: False)
+    monkeypatch.setattr('fremor.check.report.file_is_offline', lambda path, dmls_bin=None: False)
     pp_dir, varlist_dir, tables_dir = _make_session_fixture(root_dir)
     (Path(tables_dir) / 'CMIP7_atmos.json').write_text(json.dumps({'variable_entry': {
         'ta_tavg-p19-hxy-air': {'dimensions': ['longitude', 'latitude', 'plev19', 'time']},
@@ -2960,7 +2954,7 @@ async def test_map_app_static_file_read_error_is_shown_in_tree(temp_dir, caplog)
     yamlfile = _amon_yaml(temp_dir, pp_dir, varlist_dir, tables_dir, component_names=['atmos'])
     app = MapApp(MapSession(yamlfile))
 
-    with caplog.at_level(logging.WARNING, logger='fremor.cmor_map'):
+    with caplog.at_level(logging.WARNING, logger='fremor.map.app'):
         async with app.run_test():
             component_node = app.query_one('#pp_tree').root.children[0]
             app.on_tree_node_expanded(_FakeTreeEvent(component_node, 'pp_tree'))

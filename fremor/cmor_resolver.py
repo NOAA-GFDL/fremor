@@ -18,7 +18,7 @@ from typing import Optional
 
 import yaml
 
-from .cmor_helpers import check_path_existence
+from ._io import check_path_existence
 
 
 def _resolve_yaml_reference(base_yaml: Path, reference: str) -> Path:
