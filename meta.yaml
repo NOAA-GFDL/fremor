@@ -38,6 +38,8 @@ test:
   imports:
     - fremor
     - fremor._version
+    - fremor.check
+    - fremor.map
     - fremor.cli
     - fremor.cmor_config
     - fremor.cmor_constants

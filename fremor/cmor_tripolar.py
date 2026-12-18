@@ -27,8 +27,8 @@ from typing import Optional
 import netCDF4 as nc
 import numpy as np
 
-from .cmor_helpers import ( print_data_minmax, from_ds_get_this,
-                            find_statics_file, find_gold_ocean_statics_file )
+from .netcdf_utils import from_ds_get_this, print_data_minmax
+from .statics import find_gold_ocean_statics_file, find_statics_file
 
 fre_logger = logging.getLogger(__name__)
 

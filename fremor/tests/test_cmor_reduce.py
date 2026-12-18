@@ -17,7 +17,7 @@ import pytest
 from netCDF4 import Dataset
 
 from fremor import cmor_mixer
-from fremor.cmor_check import _build_table_report
+from fremor.check.report import build_table_report
 from fremor.cmor_map import _remapped_value
 from fremor.cmor_mixer import cmor_run_subtool, index_existing_outputs
 from fremor.cmor_reduce import apply_reduce, parse_varlist_value, varlist_target
@@ -279,13 +279,13 @@ def test_check_report_reduce_and_invalid_entries():
     malformed values instead of silently ignoring them '''
     varlists = {'AERmonZ': [('atmos', 'v.json', {
         'ta': ZONAL_TA, 'ua': 'ua', 'va': {'name': 'va', 'reduce': 'bogus'}})]}
-    report = _build_table_report(str(CMIP6_AERMONZ), 'CMIP6', varlists, show_mapped=True)
+    report = build_table_report(str(CMIP6_AERMONZ), 'CMIP6', varlists, show_mapped=True)
     assert report['one_to_one_mapped']['ta'] == ('atmos', 'ta')
     assert report['reduce'] == {'ta': 'zonal_mean'}
     assert 'va' in report['unmapped']
     assert report['invalid_entries'][0]['local_key'] == 'va'
     assert 'unknown reduce method' in report['invalid_entries'][0]['error']
 
-    plain = _build_table_report(str(CMIP6_AERMONZ), 'CMIP6',
+    plain = build_table_report(str(CMIP6_AERMONZ), 'CMIP6',
                                 {'AERmonZ': [('atmos', 'v.json', {'ta': 'ta'})]})
     assert 'reduce' not in plain and 'invalid_entries' not in plain

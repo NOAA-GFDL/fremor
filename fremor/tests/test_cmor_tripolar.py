@@ -9,7 +9,7 @@ import netCDF4
 import numpy as np
 import pytest
 
-from fremor import cmor_helpers, cmor_tripolar
+from fremor import cmor_tripolar, statics
 from fremor import cmor_run_subtool
 from fremor.cmor_helpers import check_dataset_for_ocean_grid
 from fremor.cmor_tripolar import load_tripolar_grid
@@ -385,7 +385,7 @@ def test_selected_ocean_statics_failure_does_not_fall_back(tmp_path, monkeypatch
         def fail_copy(_source, _destination):
             raise PermissionError('selected statics could not be copied')
 
-        monkeypatch.setattr(cmor_helpers.shutil, 'copy2', fail_copy)
+        monkeypatch.setattr(statics.shutil, 'copy2', fail_copy)
     expected_error = PermissionError if source_exists else FileNotFoundError
     with pytest.raises(expected_error, match='selected'):
         load_tripolar_grid(

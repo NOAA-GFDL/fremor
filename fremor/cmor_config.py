@@ -21,35 +21,18 @@ Functions
 import glob
 import json
 import logging
-import os
 from pathlib import Path
-import re
-import shutil
-import subprocess
 from typing import Optional
-
-import yaml
 
 from ._version import __version__
 from .cmor_finder import make_simple_varlist, make_static_varlist
-from .cmor_constants import EXCLUDED_TABLE_SUFFIXES, STATIC_DATA_SERIES_TYPE, STATIC_FREQ
-from .cmor_helpers import static_file_path
+from .cmor_constants import STATIC_DATA_SERIES_TYPE, STATIC_FREQ
+from .frequency import bronx_to_iso_chunk
+from .pp_layout import static_file_path
+from ._archive import recall_files
+from .mip_tables import filter_mip_tables, infer_mip_era
 
 fre_logger = logging.getLogger(__name__)
-
-
-def _bronx_to_iso_chunk(chunk: str) -> str:
-    """Convert FRE-bronx chunk syntax like ``5yr`` to CMOR YAML syntax like ``P5Y``.
-
-    This helper intentionally only handles year-based chunks because that is the
-    only chunk shape currently emitted by ``fremor config``.
-    """
-    if chunk.startswith('P') and chunk.endswith('Y'):
-        return chunk
-    match = re.fullmatch(r'(\d+)yr', str(chunk))
-    if match is None:
-        raise ValueError(f'chunk must be ISO8601 like P5Y or bronx-style like 5yr, got {chunk}')
-    return f'P{match.group(1)}Y'
 
 
 def _component_static_file(entry: str, component_name: str) -> Optional[str]:
@@ -65,24 +48,6 @@ def _component_static_file(entry: str, component_name: str) -> Optional[str]:
     else:
         fre_logger.debug('no static file %s, skipping', static_file)
     return None
-
-
-def _recall_static_files(static_files: list, dmget_bin: str = 'dmget') -> None:
-    """Recall the static files from tape in one ``dmget`` batch before they are read, rather than one
-    at a time as each is opened. Best effort: if ``dmget`` is not found (e.g. off the GFDL systems) or
-    fails, the files are left to be recalled as they are read."""
-    if not static_files:
-        return
-    binary = shutil.which(dmget_bin)
-    if binary is None:
-        fre_logger.info('dmget executable %r not found, not recalling %d static files before reading them',
-                        dmget_bin, len(static_files))
-        return
-    fre_logger.info('recalling %d static files in one dmget batch', len(static_files))
-    try:
-        subprocess.run([binary, *static_files], check=True)
-    except (OSError, subprocess.CalledProcessError) as exc:
-        fre_logger.warning('dmget of the static files failed, they will be recalled as they are read: %s', exc)
 
 
 def _append_target_component_lines(lines: list, appended_table_header: bool, variable_list: str,
@@ -120,57 +85,6 @@ def _append_target_component_lines(lines: list, appended_table_header: bool, var
     return True
 
 
-def _filter_mip_tables(mip_tables_dir: str, mip_era: str):
-    """
-    Glob MIP table JSON files from the given directory, filtering out
-    non-variable-entry tables (grids, coordinates, etc.).
-
-    :param mip_tables_dir: Path to directory containing MIP table JSON files.
-    :type mip_tables_dir: str
-    :param mip_era: MIP era string, e.g. 'cmip6', 'cmip6plus', or 'cmip7'.
-    :type mip_era: str
-    :return: List of paths to MIP table JSON files.
-    :rtype: list[str]
-    """
-    era_upper = mip_era.upper()
-    if era_upper != 'CMIP6PLUS':
-        all_tables = glob.glob(f'{mip_tables_dir}/{era_upper}_*.json')
-    else:
-        all_tables = glob.glob(f'{mip_tables_dir}/MIP_*.json')
-
-    filtered = []
-    for table_path in all_tables:
-        table_stem = Path(table_path).stem  # e.g. "CMIP7_ocean"
-        suffix = table_stem.split('_', maxsplit=1)[1] if '_' in table_stem else ''
-        if suffix not in EXCLUDED_TABLE_SUFFIXES:
-            filtered.append(table_path)
-
-    fre_logger.ddebug('filtered MIP tables (%d of %d): %s',
-                      len(filtered), len(all_tables), filtered)
-    return filtered
-
-
-def _infer_mip_era(mip_tables_dir: str) -> str:
-    """Infer the MIP era from table filename prefixes."""
-    table_files = [Path(path).name for path in glob.glob(f'{mip_tables_dir}/*.json')]
-    era_patterns = {
-        'cmip6': lambda name: name.startswith('CMIP6_'),
-        'cmip6plus': lambda name: name.startswith('MIP_'),
-        'cmip7': lambda name: name.startswith('CMIP7_'),
-    }
-    eras = [era for era, matches in era_patterns.items()
-            if any(matches(name) for name in table_files)]
-    if len(eras) == 1:
-        return eras[0]
-    if not eras:
-        raise ValueError(
-            f'could not infer MIP era from tables in {mip_tables_dir}; expected '
-            'CMIP6_*.json, MIP_*.json, or CMIP7_*.json')
-    raise ValueError(
-        f'could not infer MIP era from tables in {mip_tables_dir}; found tables for '
-        f'multiple eras: {", ".join(eras)}')
-
-
 def _component_ts_layouts(entry: str, freq: Optional[str],
                           chunk: Optional[str]) -> list:
     """Return a component's Bronx (frequency, chunk) layouts matching any CLI filters."""
@@ -183,66 +97,6 @@ def _component_ts_layouts(entry: str, freq: Optional[str],
         if (freq is None or found_freq == freq) and (chunk is None or found_chunk == chunk):
             layouts.add((found_freq, found_chunk))
     return sorted(layouts)
-
-
-def _load_config_yaml(yamlfile: str) -> dict:
-    """
-    Load a self-contained CMOR YAML file, as written by ``cmor_config_subtool`` (``fremor
-    config``), and return the resolved directories/table_targets that downstream tools
-    (``fremor check``, ``fremor map``) need -- so they can derive pp_dir, the MIP tables
-    directory, the MIP era, and each component's variable_list path straight from the yaml
-    instead of requiring all of that to be passed as separate flags.
-
-    :param yamlfile: Path to a CMOR YAML file produced by ``fremor config``.
-    :type yamlfile: str
-    :raises FileNotFoundError: If yamlfile, its pp_dir, or its table_dir do not exist.
-    :raises ValueError: If yamlfile has no top-level ``cmor`` mapping.
-    :return: dict with keys ``mip_era``, ``pp_dir``, ``mip_tables_dir``, ``outdir`` (the
-        CMORized-output root, as written in the yaml -- None if absent, and never checked for
-        existence here since a run may simply not have happened yet), ``table_targets``,
-        ``start``/``stop`` (the run's year bounds, as written in the yaml -- None if absent),
-        ``exp_json`` (the experiment configuration path, env vars expanded -- None if absent),
-        ``yaml_doc`` (the fully parsed yaml document, for callers that need to write changes
-        -- e.g. a disabled flag toggled in ``fremor map`` -- back to ``yamlfile``).
-    :rtype: dict
-    """
-    if not Path(yamlfile).is_file():
-        raise FileNotFoundError(f'yamlfile does not exist: {yamlfile}')
-
-    with open(yamlfile, 'r', encoding='utf-8') as handle:
-        yaml_doc = yaml.safe_load(handle)
-
-    if not isinstance(yaml_doc, dict) or 'cmor' not in yaml_doc:
-        raise ValueError(
-            f"invalid CMOR YAML file '{yamlfile}': expected a top-level mapping "
-            "containing a 'cmor' section.")
-    cmor_yaml_dict = yaml_doc['cmor']
-    directories = cmor_yaml_dict.get('directories') or {}
-
-    pp_dir = os.path.expandvars(directories['pp_dir'])
-    if not Path(pp_dir).is_dir():
-        raise FileNotFoundError(f'pp_dir from yamlfile does not exist: {pp_dir}')
-
-    mip_tables_dir = os.path.expandvars(directories['table_dir'])
-    if not Path(mip_tables_dir).is_dir():
-        raise FileNotFoundError(f'mip_tables_dir from yamlfile does not exist: {mip_tables_dir}')
-
-    outdir = directories.get('outdir')
-    if outdir is not None:
-        outdir = os.path.expandvars(outdir)
-
-    return {
-        'mip_era': cmor_yaml_dict['mip_era'],
-        'pp_dir': pp_dir,
-        'mip_tables_dir': mip_tables_dir,
-        'outdir': outdir,
-        'table_targets': cmor_yaml_dict.get('table_targets') or [],
-        'start': cmor_yaml_dict.get('start'),
-        'stop': cmor_yaml_dict.get('stop'),
-        'exp_json': (os.path.expandvars(cmor_yaml_dict['exp_json'])
-                     if cmor_yaml_dict.get('exp_json') else None),
-        'yaml_doc': yaml_doc,
-    }
 
 
 def cmor_config_subtool(
@@ -323,7 +177,7 @@ def cmor_config_subtool(
     if not Path(mip_tables_dir).is_dir():
         raise FileNotFoundError(f'mip_tables_dir does not exist: {mip_tables_dir}')
     if mip_era is None:
-        mip_era = _infer_mip_era(mip_tables_dir)
+        mip_era = infer_mip_era(mip_tables_dir)
     if not Path(exp_config).is_file():
         raise FileNotFoundError(f'exp_config does not exist: {exp_config}')
     with open(exp_config, encoding='utf-8') as handle:
@@ -343,7 +197,7 @@ def cmor_config_subtool(
     Path(output_yaml).parent.mkdir(parents=True, exist_ok=True)
 
     # ---- gather MIP tables ----
-    mip_tables = _filter_mip_tables(mip_tables_dir, mip_era)
+    mip_tables = filter_mip_tables(mip_tables_dir, mip_era)
     if not mip_tables:
         raise ValueError(
             f'no MIP tables found in {mip_tables_dir} for era {mip_era} after filtering')
@@ -370,7 +224,8 @@ def cmor_config_subtool(
         for entry in ppcompdirs:
             if Path(entry).is_dir():
                 static_files[entry] = _component_static_file(entry, Path(entry).name)
-        _recall_static_files([path for path in static_files.values() if path is not None], dmget_bin)
+        recall_files([path for path in static_files.values() if path is not None], dmget_bin,
+                     what='static files')
 
     # ---- build YAML lines ----
     lines = [
@@ -473,7 +328,7 @@ def cmor_config_subtool(
                     )
                     continue
 
-                chunk_iso = _bronx_to_iso_chunk(component_chunk)
+                chunk_iso = bronx_to_iso_chunk(component_chunk)
                 target_components.append(
                     (component_freq, chunk_iso, component_name, variable_list, 'ts')
                 )

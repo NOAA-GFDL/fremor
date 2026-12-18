@@ -1,5 +1,5 @@
 '''
-tests for fremor.cmor_check.cmor_check_subtool
+tests for fremor.check.cmor_check_subtool
 '''
 
 import json
@@ -12,8 +12,11 @@ import pytest
 import yaml
 from netCDF4 import Dataset
 
-from fremor import cmor_check as check_module
-from fremor.cmor_check import cmor_check_subtool
+from fremor import _archive
+from fremor.check import ( coverage as check_coverage, discovery as check_discovery, findings as check_findings,
+                           mip_queries as check_mip_queries, render as check_render, report as check_report )
+from fremor._filenames import cmor_output_date_range, fre_ts_date_range, in_year_range
+from fremor.check import cmor_check_subtool
 from fremor.tests._cmor_test_helpers import (
     component_entry as _component_entry,
     minimal_cmor_yaml_doc,
@@ -42,15 +45,15 @@ def _write_yaml(temp_dir, table_targets, mip_era='cmip6', pp_dir=None, table_dir
 def test_check_filename_and_input_directory_helpers(tmp_path):
     ''' malformed time-series names are tolerated, and a missing frequency has no input dir '''
     component = _component_entry('atmos', tmp_path / 'varlist.json')
-    assert check_module._component_input_dir(str(tmp_path), {'freq': None}, component) is None
+    assert check_discovery.component_input_dir(str(tmp_path), {'freq': None}, component) is None
 
     malformed = Path('atmos.not-a-range.tas.nc')
     no_range = Path('no-date.nc')
-    assert check_module._in_run_bounds(malformed, 2000, 2010)
-    assert check_module._date_range_from_filename(no_range) is None
-    assert check_module._date_range_from_filename(malformed) is None
-    assert check_module._time_coverage([no_range])['status'] == 'unknown'
-    assert check_module._output_date_range_from_filename(no_range) is None
+    assert in_year_range(malformed, 2000, 2010)
+    assert fre_ts_date_range(no_range) is None
+    assert fre_ts_date_range(malformed) is None
+    assert check_coverage.time_coverage([no_range])['status'] == 'unknown'
+    assert cmor_output_date_range(no_range) is None
 
 
 def test_dmls_helpers_fall_back_when_binary_is_unavailable(tmp_path, monkeypatch):
@@ -58,14 +61,14 @@ def test_dmls_helpers_fall_back_when_binary_is_unavailable(tmp_path, monkeypatch
     path = tmp_path / 'input.nc'
     missing_dmls = str(tmp_path / 'missing-dmls')
 
-    assert check_module._dmls_offline_files([], dmls_bin=missing_dmls) is None
-    assert check_module._dmls_offline_files([path], dmls_bin=missing_dmls) is None
-    assert check_module._dmls_state_for_file(path, dmls_bin=missing_dmls) is None
-    monkeypatch.setattr(check_module.shutil, 'which', lambda _binary: None)
-    assert check_module._dmls_state_for_file(path) is None
-    assert not check_module._is_file_staged(path)
+    assert _archive.dmls_offline_files([], dmls_bin=missing_dmls) is None
+    assert _archive.dmls_offline_files([path], dmls_bin=missing_dmls) is None
+    assert _archive.dmls_state_for_file(path, dmls_bin=missing_dmls) is None
+    monkeypatch.setattr(_archive.shutil, 'which', lambda _binary: None)
+    assert _archive.dmls_state_for_file(path) is None
+    assert not _archive.is_file_staged(path)
     path.touch()
-    assert check_module._is_file_staged(path)
+    assert _archive.is_file_staged(path)
 
 
 def test_staging_status_reports_partially_staged_files(tmp_path, monkeypatch):
@@ -74,10 +77,10 @@ def test_staging_status_reports_partially_staged_files(tmp_path, monkeypatch):
              tmp_path / 'atmos.199501-199912.tas.nc']
     for path in files:
         path.touch()
-    monkeypatch.setattr(check_module, '_dmls_offline_files',
+    monkeypatch.setattr(check_coverage, 'dmls_offline_files',
                         lambda paths, dmls_bin=None: {str(files[0])})
 
-    result = check_module._staging_status(files, dmls_bin='unused')
+    result = check_coverage.staging_status(files, dmls_bin='unused')
 
     assert result['status'] == 'partially_staged'
     assert result['unstaged_files'] == [str(files[0])]
@@ -98,9 +101,9 @@ def test_scalar_vertical_token_recognizes_only_scalar_z_coordinates(tmp_path):
         without_scalar_z.coordinates = 'time'
 
     with Dataset(nc_path) as ds:
-        assert check_module._scalar_vertical_token(ds, 'tas', ['height2m']) == 'height2m'
-        assert check_module._scalar_vertical_token(ds, 'tas', ['unknown']) is None
-        assert check_module._scalar_vertical_token(ds, 'tas_timecoord', ['height2m']) is None
+        assert check_findings._scalar_vertical_token(ds, 'tas', ['height2m']) == 'height2m'
+        assert check_findings._scalar_vertical_token(ds, 'tas', ['unknown']) is None
+        assert check_findings._scalar_vertical_token(ds, 'tas_timecoord', ['height2m']) is None
 
 
 def test_inspection_helpers_report_corrupt_input(tmp_path):
@@ -110,15 +113,15 @@ def test_inspection_helpers_report_corrupt_input(tmp_path):
     bounds = {'valid_min': 0.0, 'valid_max': None,
               'ok_min_mean_abs': None, 'ok_max_mean_abs': None}
 
-    assert check_module._input_vertical_token(str(corrupt), 'tas') is check_module._INSPECTION_ERROR
-    assert check_module._attrs_finding([], [], [corrupt])['status'] == 'unknown'
-    assert check_module._range_finding(bounds, [corrupt])['status'] == 'unknown'
+    assert check_findings._input_vertical_token(str(corrupt), 'tas') is check_findings._INSPECTION_ERROR
+    assert check_findings.attrs_finding([], [], [corrupt])['status'] == 'unknown'
+    assert check_findings.range_finding(bounds, [corrupt])['status'] == 'unknown'
 
 
 def test_range_helpers_handle_invalid_bounds_and_missing_data(tmp_path):
     ''' invalid table bounds are ignored and all-masked input has unknown range '''
     table_data = {'variable_entry': {'tas': {'valid_min': 'not-a-number'}}}
-    bounds = check_module._mip_variable_range_bounds(table_data, 'tas', 'CMIP6')
+    bounds = check_mip_queries.mip_variable_range_bounds(table_data, 'tas', 'CMIP6')
     assert bounds['valid_min'] is None
 
     nc_path = tmp_path / 'atmos.199001-199412.tas.nc'
@@ -127,7 +130,7 @@ def test_range_helpers_handle_invalid_bounds_and_missing_data(tmp_path):
         variable = ds.createVariable('tas', 'f4', ('x',), fill_value=-999.0)
         variable[:] = np.ma.masked_all(2)
 
-    finding = check_module._range_finding(
+    finding = check_findings.range_finding(
         {'valid_min': 0.0, 'valid_max': None, 'ok_min_mean_abs': None, 'ok_max_mean_abs': None},
         [nc_path],
     )
@@ -143,7 +146,7 @@ def test_range_finding_reports_all_out_of_range_bounds(tmp_path):
         variable = ds.createVariable('tas', 'f4', ('x',))
         variable[:] = [-2.0, 4.0]
 
-    finding = check_module._range_finding(
+    finding = check_findings.range_finding(
         {'valid_min': 0.0, 'valid_max': 3.0, 'ok_min_mean_abs': 3.5, 'ok_max_mean_abs': 2.5},
         [nc_path],
     )
@@ -155,7 +158,7 @@ def test_range_finding_reports_all_out_of_range_bounds(tmp_path):
 def test_cmip7_brand_helpers_handle_unique_missing_and_unreadable_sources(tmp_path):
     ''' unique brands need no input, absent components resolve to None, corrupt input is skipped '''
     single_brand_table = {'variable_entry': {'tas_tavg-u-hxy-u': {}}}
-    assert check_module._source_brand(
+    assert check_report._source_brand(
         single_brand_table, 'tas', ('atmos', 'tas'), None, str(tmp_path),
         {'target_components': []}, None, None, None, {},
     ) == 'tavg-u-hxy-u'
@@ -164,7 +167,7 @@ def test_cmip7_brand_helpers_handle_unique_missing_and_unreadable_sources(tmp_pa
         'tas_tavg-u-hxy-u': {},
         'tas_tavg-u-hxy-air': {},
     }}
-    assert check_module._source_brand(
+    assert check_report._source_brand(
         multi_brand_table, 'tas', ('missing', 'tas'), None, str(tmp_path),
         {'target_components': []}, None, None, None, {},
     ) is None
@@ -173,7 +176,7 @@ def test_cmip7_brand_helpers_handle_unique_missing_and_unreadable_sources(tmp_pa
     input_dir.mkdir(parents=True)
     corrupt = input_dir / 'atmos.199001-199412.tas.nc'
     corrupt.write_bytes(b'not a NetCDF file' * 1000)
-    assert check_module._input_dir_brand(
+    assert check_report._input_dir_brand(
         input_dir, 'tas', 'tas', multi_brand_table, None, None, None,
         str(tmp_path / 'missing-dmls'),
     ) is None
@@ -200,14 +203,14 @@ def test_check_report_prints_exp_config_unmapped_and_invalid_sections(capsys):
         },
     }
 
-    check_module._print_report(report, show_unmapped=True)
+    check_render.print_report(report, show_unmapped=True)
 
     output = capsys.readouterr().out
     assert '[EXPERIMENT CONFIG]' in output
     assert '- tas' in output
     assert 'atmos:bad: malformed mapping' in output
     assert 'no one-to-one-mapped or multi-brand variables to check' in output
-    assert check_module._coverage_finding({'status': 'unknown'}, None) == (
+    assert check_render._coverage_finding({'status': 'unknown'}, None) == (
         'coverage=unknown (no parseable date range in filenames)'
     )
 
@@ -478,7 +481,7 @@ def test_cmor_check_subtool_reports_startup_progress(temp_dir, capsys, caplog): 
         _table_target('Amon', [_component_entry('atmos', varlist_path)])
     ], table_dir=tables_dir)
 
-    with caplog.at_level( logging.INFO, logger='fremor.cmor_check'):
+    with caplog.at_level( logging.INFO, logger='fremor.check.subtool'):
         cmor_check_subtool(yamlfile=yamlfile, json_output=True)
 
     captured = caplog.messages
@@ -823,7 +826,7 @@ def test_cmor_check_subtool_dims_mismatch_plev_vs_alevel(
     output = capsys.readouterr().out
     assert 'dims=vertical_dim_mismatch' in output
     assert 'renaming the input coordinate is not a conversion' in output
-    assert all(color == 'red' for color, _ in check_module._dims_findings({'dims': dims}))
+    assert all(color == 'red' for color, _ in check_render._dims_findings({'dims': dims}))
 
 
 @pytest.mark.parametrize('table_dims,expected', [
@@ -835,7 +838,7 @@ def test_dims_pressure_guidance_only_for_pressure_targets(tmp_path, table_dims, 
     ''' matching model-level brands and unrelated mismatches need no pressure conversion advice '''
     path = tmp_path / 'atmos.197901-198312.ta.nc'
     _write_input_nc(path, 'ta', vertical_dim='lev')
-    dims = check_module._vertical_dim_finding(table_dims, [path])
+    dims = check_findings.vertical_dim_finding(table_dims, [path])
     assert dims['status'] == expected
     assert 'reason' not in dims
 
@@ -1341,7 +1344,7 @@ def test_attrs_missing_area_does_not_hide_qualifiers(tmp_path, table_methods, in
     ''' missing area metadata is uncertain, not permission to drop masks or different operations '''
     path = tmp_path / 'atmos.000101-000512.tas.nc'
     _write_input_nc_with_attrs(path, 'tas', units='K', cell_methods=input_methods)
-    attrs = check_module._attrs_finding(['K'], [table_methods], [path])
+    attrs = check_findings.attrs_finding(['K'], [table_methods], [path])
     assert attrs['cell_methods']['status'] == expected
     assert attrs['cell_methods']['input'] == input_methods
 
@@ -1352,14 +1355,14 @@ def test_attrs_fraction_notation_remains_actionable(tmp_path, input_units, expec
     ''' do not equate range-style units or percentages with dimensionless fractions '''
     path = tmp_path / 'ice.000101-000512.sitimefrac.nc'
     _write_input_nc_with_attrs(path, 'sitimefrac', units=input_units, cell_methods='time: mean')
-    attrs = check_module._attrs_finding(['1'], ['area: time: mean'], [path])
+    attrs = check_findings.attrs_finding(['1'], ['area: time: mean'], [path])
     assert attrs['units']['status'] == expected
     assert attrs['units']['input'] == input_units
     assert attrs['status'] == ('incomplete' if expected == 'ok' else 'mismatch')
     if input_units == '0-1':
         assert 'confirm fractional values' in attrs['units']['reason']
         assert 'no unit conversion' in attrs['units']['reason']
-        findings = check_module._attrs_findings({'attrs': attrs})
+        findings = check_render._attrs_findings({'attrs': attrs})
         assert any(color == 'red' and 'confirm fractional values' in text
                    for color, text in findings)
 
@@ -1599,7 +1602,7 @@ def _multi_brand_setup(temp_dir, aer_dims, monkeypatch): # pylint: disable=redef
     lat-lon atmos pp file and an atmos_aer pp file over `aer_dims` (None: no file at all).
     The pp files count as staged: a just-written file can briefly have fewer allocated blocks
     than its size, which the stat-based staging heuristic reads as offline. '''
-    monkeypatch.setattr('fremor.cmor_check._file_is_offline', lambda path, dmls_bin=None: False)
+    monkeypatch.setattr('fremor.check.report.file_is_offline', lambda path, dmls_bin=None: False)
     temp_root = Path(temp_dir)
     tables_dir = temp_root / 'tables'
     tables_dir.mkdir()
@@ -1673,10 +1676,10 @@ def test_cmor_check_subtool_cmip7_unresolved_brand_stays_multiply_mapped(temp_di
 def test_cmor_check_subtool_cmip7_offline_source_not_opened(temp_dir, monkeypatch): # pylint: disable=redefined-outer-name
     ''' a source whose pp file is still offline is never opened, leaving its brand unresolved '''
     yamlfile = _multi_brand_setup(temp_dir, ['time', 'plev', 'lat'], monkeypatch)
-    monkeypatch.setattr('fremor.cmor_check._file_is_offline',
+    monkeypatch.setattr('fremor.check.report.file_is_offline',
                         lambda path, dmls_bin=None: 'atmos_aer' in path.name)
     opened = []
-    monkeypatch.setattr('fremor.cmor_check.resolve_input_file_brand',
+    monkeypatch.setattr('fremor.check.report.resolve_input_file_brand',
                         lambda path, *args: opened.append(path.name) or 'tavg-p19-hxy-air')
 
     report = cmor_check_subtool(yamlfile=yamlfile)

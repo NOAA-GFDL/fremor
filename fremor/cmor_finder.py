@@ -34,7 +34,9 @@ from typing import Optional, Dict, IO
 import numpy as np
 from netCDF4 import Dataset, Variable
 
-from .cmor_helpers import get_json_file_data, static_file_variables, split_cmip7_name
+from ._io import get_json_file_data
+from .brands import split_cmip7_name
+from .pp_layout import static_file_variables
 from .cmor_reduce import varlist_target
 from .cmor_constants import DO_NOT_PRINT_LIST
 

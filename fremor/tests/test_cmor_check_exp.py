@@ -13,10 +13,9 @@ import pytest
 import yaml
 from netCDF4 import Dataset
 
-from fremor import cmor_check_exp
-from fremor.cmor_check import cmor_check_subtool
-from fremor.cmor_check_exp import ( _posix_bre_to_python, check_exp_config, find_emd_grid_cells_dir,
-                                    grid_finding, grid_label_spec, load_cv, load_emd_grid_cell )
+from fremor.check import cmor_check_subtool, exp_config as exp_config_module
+from fremor.check.exp_config import ( _posix_bre_to_python, check_exp_config, find_emd_grid_cells_dir,
+                                      grid_finding, grid_label_spec, load_cv, load_emd_grid_cell )
 
 ROOTDIR = Path(__file__).parent / 'test_files'
 CMIP6_TABLES = ROOTDIR / 'cmip6-cmor-tables' / 'Tables'
@@ -58,7 +57,7 @@ def test_posix_bre_to_python():
 
 def test_cv_regex_collections_are_not_literal_membership_lists():
     ''' a regex-valued CV collection is excluded from literal term membership checks '''
-    assert cmor_check_exp._cv_terms(['^source_[0-9]+$', '.*']) is None
+    assert exp_config_module._cv_terms(['^source_[0-9]+$', '.*']) is None
 
 
 # ---------------------------------------------------------------------------
@@ -109,7 +108,7 @@ def test_check_exp_config_experiment_consistency(tmp_path):
 
 def test_check_consistency_parentless_experiment_and_sub_experiment():
     ''' a configured parent and disallowed sub-experiment are both reported '''
-    findings = cmor_check_exp._check_consistency(
+    findings = exp_config_module._check_consistency(
         {'experiment_id': 'control', 'parent_experiment_id': 'piControl',
          'sub_experiment_id': 'unexpected'},
         {'experiment_id': {'control': {'parent_experiment_id': [],
@@ -124,7 +123,7 @@ def test_check_consistency_parentless_experiment_and_sub_experiment():
 
 def test_check_consistency_flags_parent_fields_for_parentless_experiment():
     ''' parent metadata is warned about when the experiment has no parent '''
-    findings = cmor_check_exp._check_consistency(
+    findings = exp_config_module._check_consistency(
         {'experiment_id': 'control', 'parent_experiment_id': 'no parent',
          'parent_variant_label': 'r1'},
         {'experiment_id': {'control': {'parent_experiment_id': []}}},
@@ -163,7 +162,7 @@ def test_check_exp_config_missing_calendar(tmp_path):
 
 def test_check_license_without_text_returns_no_finding():
     ''' an absent license text does not produce a pattern mismatch '''
-    assert not cmor_check_exp._check_license({}, {'license': ['^valid license$']})
+    assert not exp_config_module._check_license({}, {'license': ['^valid license$']})
 
 
 def test_check_exp_config_file_problems(tmp_path):
@@ -268,8 +267,8 @@ def no_emd_download(monkeypatch):
     ''' no test may reach the network for an EMD grid definition '''
     def _offline(*args, **kwargs):
         raise OSError('network disabled in tests')
-    monkeypatch.setattr(cmor_check_exp.urllib.request, 'urlopen', _offline)
-    monkeypatch.setattr(cmor_check_exp, '_EMD_CACHE', {})
+    monkeypatch.setattr(exp_config_module.urllib.request, 'urlopen', _offline)
+    monkeypatch.setattr(exp_config_module, '_EMD_CACHE', {})
 
 
 def _g225_spec():
@@ -321,7 +320,7 @@ def test_load_emd_grid_cell_download(monkeypatch):
         calls.append(url)
         return _Response()
 
-    monkeypatch.setattr(cmor_check_exp.urllib.request, 'urlopen', _urlopen)
+    monkeypatch.setattr(exp_config_module.urllib.request, 'urlopen', _urlopen)
     assert load_emd_grid_cell('g225')['westernmost_longitude'] == 0.625
     assert load_emd_grid_cell('g225')['southernmost_latitude'] == -89.5
     assert calls == ['https://raw.githubusercontent.com/WCRP-CMIP/Essential-Model-Documentation/'
@@ -346,7 +345,7 @@ def test_load_emd_grid_cell_warns_for_invalid_local_json(tmp_path, caplog):
     local = grid_cells / 'g225.json'
     local.write_text('{invalid json', encoding='utf-8')
 
-    with caplog.at_level('WARNING', logger='fremor.cmor_check_exp'):
+    with caplog.at_level('WARNING', logger='fremor.check.exp_config'):
         assert load_emd_grid_cell('g225', grid_cells, download=False) is None
 
     assert f'could not parse {local}' in caplog.text

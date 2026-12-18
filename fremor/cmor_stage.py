@@ -14,9 +14,13 @@ from typing import Optional, Sequence
 import yaml
 
 from .cmor_constants import STATIC_FREQ
-from .cmor_helpers import ( component_input_path, get_bronx_freq_from_mip_table, is_static_component,
-                            resolve_named_ps_source, split_cmip7_name )
+from .brands import split_cmip7_name
+from .frequency import get_bronx_freq_from_mip_table
+from .pp_layout import component_input_path, is_static_component
+from .ps_companion import resolve_named_ps_source
 from .cmor_reduce import varlist_target
+from ._filenames import in_year_range, year_bound
+from .mip_tables import mip_table_path
 
 
 fre_logger = logging.getLogger(__name__)
@@ -34,52 +38,6 @@ class _StageConfig:
     mip_era: str
     start: Optional[int]
     stop: Optional[int]
-
-
-def _year_bound(value: Optional[str],
-                name: str) -> Optional[int]:
-    """
-    Validate and convert an optional four-digit year bound.
-    """
-    if value is None:
-        return None
-    value_text = str(value)
-    if len(value_text) != 4 or not value_text.isdigit():
-        raise ValueError(f'{name} must be a four-digit year (YYYY), got {value!r}')
-    return int(value_text)
-
-
-def _in_year_range(path: Path,
-                   start: Optional[int],
-                   stop: Optional[int]) -> bool:
-    """
-    Return whether a FRE time-series filename is wholly within the bounds.
-    """
-    if start is None and stop is None:
-        return True
-
-    parts = path.name.split('.')
-    try:
-        date_range = parts[-3]
-        first_date, last_date = date_range.split('-', maxsplit=1)
-        first_year = int(first_date[:4])
-        last_year = int(last_date[:4])
-    except (IndexError, TypeError, ValueError) as exc:
-        raise ValueError(
-            f'cannot read a start-end date range from input filename {path}'
-        ) from exc
-
-    return not ((start is not None and first_year < start) or
-                (stop is not None and last_year > stop))
-
-
-def _table_json_prefix(mip_era: str) -> str:
-    """
-    MIP table JSON filename prefix: 'MIP' for cmip6plus, whose mip-cmor-tables repo uses
-    a bare 'MIP_' prefix instead of an era-specific one, else the era itself. Matches
-    _mip_table_paths in cmor_check.py.
-    """
-    return 'MIP' if mip_era == 'CMIP6PLUS' else mip_era
 
 
 def _table_local_variables(table_path: Path,
@@ -175,8 +133,8 @@ def _load_stage_config(yamlfile: str,
     if mip_era not in {'CMIP6', 'CMIP6PLUS', 'CMIP7'}:
         raise ValueError(f'unsupported mip_era: {mip_era}')
 
-    start_year = _year_bound(start if start is not None else config.get('start'), 'start')
-    stop_year = _year_bound(stop if stop is not None else config.get('stop'), 'stop')
+    start_year = year_bound(start if start is not None else config.get('start'), 'start')
+    stop_year = year_bound(stop if stop is not None else config.get('stop'), 'stop')
     if start_year is not None and stop_year is not None and start_year > stop_year:
         raise ValueError(f'start year {start_year} is later than stop year {stop_year}')
     return _StageConfig(config, pp_dir, table_dir, mip_era, start_year, stop_year)
@@ -197,7 +155,7 @@ def _component_stage_files(input_dir: Path,
         parts = path.name.split('.')
         if len(parts) < 4 or parts[-2] not in local_variables:
             continue
-        if not _in_year_range(path, start, stop):
+        if not in_year_range(path, start, stop, strict=True):
             continue
 
         input_files.add(path.resolve())
@@ -241,8 +199,7 @@ def collect_stage_files(yamlfile: str,
             fre_logger.info('skipping disabled MIP table %s', table_target.get('table_name'))
             continue
         table_name = table_target['table_name']
-        table_path = (stage_config.table_dir /
-                     f'{_table_json_prefix(stage_config.mip_era)}_{table_name}.json')
+        table_path = Path(mip_table_path(str(stage_config.table_dir), stage_config.mip_era, table_name))
         freq = _frequency(table_target, table_path, stage_config.mip_era)
 
         for component in table_target.get('target_components') or []:
