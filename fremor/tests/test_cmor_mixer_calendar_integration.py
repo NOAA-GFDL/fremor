@@ -78,7 +78,7 @@ def _make_calendar_test_inputs(tmp_path):
 # Shared set of mocks – everything that would touch the filesystem or CMOR
 _MOCKS = [
     "fremor.cmor_mixer.cmorize_all_variables_in_dir",
-    "fremor.cmor_mixer.glob.glob",
+    "fremor.run_inputs.glob.glob",
 ]
 
 

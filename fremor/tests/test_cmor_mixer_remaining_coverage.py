@@ -2,7 +2,6 @@
 
 import json
 import shutil
-import subprocess
 from pathlib import Path
 
 import netCDF4
@@ -245,14 +244,14 @@ def _run_with_fake_cmor_output(tmp_path, monkeypatch, output_path, create_log=Fa
 
     monkeypatch.setattr(cmor_mixer, 'rewrite_netcdf_file_var', fake_rewrite)
     if fail_log_move:
-        run = subprocess.run
+        move = shutil.move
 
-        def fail_sidecar_move(command, *args, check=False, **kwargs):
-            if '.log' in command:
+        def fail_sidecar_move(source, destination):
+            if str(source).endswith('.log'):
                 raise OSError('test log relocation failure')
-            return run(command, *args, check=check, **kwargs)
+            return move(source, destination)
 
-        monkeypatch.setattr(cmor_mixer.subprocess, 'run', fail_sidecar_move)
+        monkeypatch.setattr(cmor_mixer.shutil, 'move', fail_sidecar_move)
 
     with caplog.at_level('INFO', logger='fremor.cmor_mixer'):
         cmor_mixer.cmorize_target_var_files(

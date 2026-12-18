@@ -98,7 +98,7 @@ def test_cmorize_cleans_inputs_when_preparation_or_relocation_fails(tmp_path, mo
     elif failure_phase == 'reduce':
         monkeypatch.setattr(cmor_mixer, 'apply_reduce', fail_reduce)
     else:
-        monkeypatch.setattr(cmor_mixer.subprocess, 'run', fail_move)
+        monkeypatch.setattr(cmor_mixer.shutil, 'move', fail_move)
 
     with pytest.raises(OSError, match='simulated'):
         cmor_mixer.cmorize_target_var_files(

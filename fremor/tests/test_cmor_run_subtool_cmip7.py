@@ -15,7 +15,7 @@ import netCDF4
 import numpy as np
 import pytest
 
-from fremor import cmor_mixer, cmor_run_subtool
+from fremor import cmor_mixer, cmor_run_subtool, run_inputs
 
 
 # where are we? we're running pytest from the base directory of this repo
@@ -570,7 +570,7 @@ def test_varlist_applies_brand_and_reduction_per_variable(cmip7_plev19_wind, mon
         'wind_v': {'name': 'va_tavg-p39-hy-air', 'reduce': 'zonal_mean'},
         'temp': 'ta',
     }), encoding='utf-8')
-    load_json = cmor_mixer.get_json_file_data
+    load_json = run_inputs.get_json_file_data
 
     def load_test_table(path):
         data = load_json(path)
@@ -579,7 +579,7 @@ def test_varlist_applies_brand_and_reduction_per_variable(cmip7_plev19_wind, mon
             entries['eastward_wind_tavg-p19-hxy-air'] = entries.pop('ua_tavg-p19-hxy-air')
         return data
 
-    monkeypatch.setattr(cmor_mixer, 'get_json_file_data', load_test_table)
+    monkeypatch.setattr(run_inputs, 'get_json_file_data', load_test_table)
     seen = []
 
     def cmorize(_indir, target_var, local_var, *_args, brand=None, reduce=None, **_kwargs):

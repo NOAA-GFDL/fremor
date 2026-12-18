@@ -83,7 +83,7 @@ CMOR_EXIT_CTL_BY_ERA = {
 
 
 # ---------------------------------------------------------------------------
-# CMIP7 brand disambiguation (used by cmor_helpers.filter_brands)
+# CMIP7 brand disambiguation (used by brands.filter_brands)
 # ---------------------------------------------------------------------------
 # Maps input netCDF vertical dimension names to their CMIP7 MIP-table
 # equivalents.  Dimensions whose names already match (e.g. plev39, height2m)
@@ -204,7 +204,7 @@ EMD_GRID_CELL_DIRNAME = 'emd_horizontal_grid_cell'
 # Tolerance, in degrees, when comparing input coordinates against a grid-label spec.
 GRID_SPEC_TOLERANCE_DEG = 1.0e-3
 
-# Per-variable grid labels (see cmor_helpers.variable_grid_label). CMOR only checks that a
+# Per-variable grid labels (see brands.variable_grid_label). CMOR only checks that a
 # grid_label is in the CV, never that it suits the variable, so a table target's single label
 # would otherwise also land on the table's global/zonal means.
 # CMIP7: the EMD's single-cell grids, by the dataset's region, for an hm (horizontal mean) brand
@@ -237,6 +237,9 @@ CMIP6PLUS_CV_URL = ('https://raw.githubusercontent.com/WCRP-CMIP/CMIP6Plus_CVs/'
 # target reading from it uses this freq, and its target components this data_series_type.
 STATIC_FREQ = 'static'
 STATIC_DATA_SERIES_TYPE = 'static'
+# stands in for an input file's date range when CMORizing from a FRE static file -- the same
+# field the static file's name, <component>.static.nc, has where a time series has its dates
+STATIC_ISO_DATETIME = 'static'
 
 
 # ---------------------------------------------------------------------------
