@@ -15,7 +15,7 @@ import yaml
 
 from .cmor_constants import STATIC_FREQ
 from .cmor_helpers import ( component_input_path, get_bronx_freq_from_mip_table, is_static_component,
-                            resolve_named_ps_source )
+                            resolve_named_ps_source, split_cmip7_name )
 from .cmor_reduce import varlist_target
 
 
@@ -104,10 +104,9 @@ def _table_local_variables(table_path: Path,
     if not isinstance(variable_list, dict):
         raise ValueError(f'variable list must contain a JSON mapping: {variable_list_path}')
 
+    valid_targets = set(table_variables)
     if mip_era == 'CMIP7':
-        valid_targets = {name.split('_')[0] for name in table_variables}
-    else:
-        valid_targets = set(table_variables)
+        valid_targets.update(split_cmip7_name(name)[0] for name in table_variables)
 
     return {
         local_var for local_var, value in variable_list.items()

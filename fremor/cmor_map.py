@@ -868,8 +868,12 @@ class MapSession:
         component/local_key sources its varlists currently map to ps (``sources``) -- the
         first place fremor yaml looks for surface pressure, before the companion file and
         ps_component."""
-        declares_ps = table_declares_ps(get_json_file_data(self.table_paths[table_name]))
-        sources = _mapped_sources(table_name, self.varlists_by_table).get('ps', [])
+        table_data = get_json_file_data(self.table_paths[table_name])
+        declares_ps = table_declares_ps(table_data)
+        ps_targets = {'ps', *_matching_variable_keys(table_data.get('variable_entry', {}),
+                                                     'ps', self.mip_era)}
+        mapped = _mapped_sources(table_name, self.varlists_by_table)
+        sources = [source for target in ps_targets for source in mapped.get(target, [])]
         return {'declares_ps': declares_ps, 'sources': sorted(sources)}
 
     def set_table_settings(self, table_name: str, values: dict) -> bool:

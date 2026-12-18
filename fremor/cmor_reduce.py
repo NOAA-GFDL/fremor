@@ -12,7 +12,8 @@ or an object naming it together with a reduction applied to the input before CMO
     {"ta": {"name": "ta", "reduce": "zonal_mean"}}
 
 e.g. to write a zonal-mean table such as ``AmonZ`` from the same lat-lon ``ta`` time series
-used for ``Amon``. An empty string (or an object with an empty name) means unmapped.
+used for ``Amon``. For CMIP7 the name in either form may be a branded table key such as
+``ua_tavg-p19-hxy-air``. An empty string (or an object with an empty name) means unmapped.
 
 Reductions
 ----------

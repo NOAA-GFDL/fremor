@@ -151,14 +151,15 @@ def test_find_table_ps_source_returns_none_without_ps_mapping(tmp_path):
                                  'monthly') == (None, None)
 
 
-def test_find_table_ps_source_warns_and_uses_first_of_multiple_mappings(tmp_path, caplog):
+@pytest.mark.parametrize('target', ['ps', 'ps_tavg-u-hxy-u'])
+def test_find_table_ps_source_warns_and_uses_first_of_multiple_mappings(tmp_path, caplog, target):
     """When multiple local variables map to ps, the first component supplies its source."""
     table_path = tmp_path / 'CMIP6_Omon.json'
-    table_path.write_text(json.dumps({'variable_entry': {'ps': {}}}), encoding='utf-8')
+    table_path.write_text(json.dumps({'variable_entry': {target: {}}}), encoding='utf-8')
     varlists = []
     for name, local_var in (('atmos', 'surface_pressure'), ('ocean', 'ps_local')):
         varlist_path = tmp_path / f'{name}.json'
-        varlist_path.write_text(json.dumps({local_var: 'ps'}), encoding='utf-8')
+        varlist_path.write_text(json.dumps({local_var: target}), encoding='utf-8')
         varlists.append({
             'component_name': name,
             'data_series_type': 'ts',

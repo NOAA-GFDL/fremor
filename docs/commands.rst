@@ -51,8 +51,8 @@ workflows are supported. Available subcommands:
    - ``-p, --exp_config TEXT`` — Experiment/model metadata JSON
    - ``-o, --outdir TEXT`` — Output directory prefix
 * Optional:
-   - ``--varlist TEXT`` — Variable list dictionary mapping modeler variable names to MIP table variable names; required unless ``--opt-var-name`` is provided
-   - ``--opt-var-name, --opt_var_name TEXT`` — Process one variable; without ``--varlist``, its name is used for both the input and MIP table variable
+   - ``--varlist TEXT`` — Variable list dictionary mapping modeler variable names to MIP table variable names. CMIP7 targets can include ``_BRAND`` to select a brand per mapping. Required unless ``--opt-var-name`` is provided
+   - ``--opt-var-name, --opt_var_name TEXT`` — Process one variable; without ``--varlist``, its name is used for both the input and MIP table variable. Append ``_BRAND`` to select an explicit CMIP7 brand instead of using ``--brand``
    - ``--brand TEXT`` — Select a CMIP7 brand suffix explicitly for ``--opt-var-name``'s MIP target. The pair must exist in the selected table. This allows an omitted ``where`` qualifier in the input ``cell_methods`` but not conflicting metadata or dimensions
    - ``--run_one`` — Process one file for testing
    - ``-g, --grid_label TEXT`` — Grid type (e.g. ``gn``, ``gr``). Global and zonal means are relabeled per variable to the controlled vocabulary's own label, since CMOR only checks that a label is in the CV: CMIP6/CMIP6Plus global means get ``gm`` and zonal means get this label with a ``z`` appended (``gnz``, ``grz``, ``gr1z``, ...); CMIP7 ``hm`` (horizontal-mean) brands get the single-cell grid for the experiment config's ``region`` (``g010`` glb, ``g011`` nh, ``g012`` sh). Hemispheric CMIP6 totals (e.g. ``siarean``), ice-sheet totals and CMIP7 zonal (``hy``/``hyb``) brands keep this label, as the CV has none of their own

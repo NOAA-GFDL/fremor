@@ -34,7 +34,7 @@ from typing import Optional, Dict, IO
 import numpy as np
 from netCDF4 import Dataset, Variable
 
-from .cmor_helpers import get_json_file_data, static_file_variables
+from .cmor_helpers import get_json_file_data, static_file_variables, split_cmip7_name
 from .cmor_reduce import varlist_target
 from .cmor_constants import DO_NOT_PRINT_LIST
 
@@ -111,7 +111,11 @@ def print_var_content(table_config_file: IO[str],
         # branded variables
         fre_logger.debug('    cmip7 case detected, checking branded variable content')
         all_branded_vars = proj_table_vars.get('variable_entry', {}).keys()
-        relevant_branded_vars = [ branded_var for branded_var in all_branded_vars if var_name in branded_var ]
+        _, brand = split_cmip7_name(var_name)
+        exact = var_name in all_branded_vars or (brand is not None and '-' in brand)
+        relevant_branded_vars = [
+            key for key in all_branded_vars if key == var_name or (not exact and var_name in key)
+        ]
         fre_logger.ddebug('found relevant_branded_vars = %s', relevant_branded_vars)
 
         var_content = []

@@ -309,7 +309,7 @@ def table_declares_ps(mip_var_cfgs: dict) -> bool:
     :return: True if the table has a ``ps`` entry (CMIP6/CMIP6Plus) or a branded ``ps_*`` entry (CMIP7).
     :rtype: bool
     """
-    return any(var == 'ps' or var.startswith('ps_')
+    return any(split_cmip7_name(var)[0] == 'ps'
                for var in (mip_var_cfgs or {}).get('variable_entry', {}))
 
 
@@ -1267,7 +1267,7 @@ def scalar_wavelength_axis(ds: Dataset, local_var: str, target_var: str,
 
     value = float(wavelength.group(1))
     for mip_var, entry in mip_var_cfgs['variable_entry'].items():
-        if mip_var != target_var and not mip_var.startswith(f'{target_var}_'):
+        if target_var not in (mip_var, split_cmip7_name(mip_var)[0]):
             continue
         dimensions = entry.get('dimensions', [])
         if isinstance(dimensions, str):
@@ -1287,6 +1287,12 @@ def _cmip7_brand_expected_rank(ds: Dataset, local_var: str, mip_dims: list) -> i
     if fixed_heights and (scalar_z_coords(ds, local_var) or get_vertical_dimension(ds, local_var) != 0):
         fixed_heights = 0
     return len(mip_dims) - fixed_heights
+
+
+def split_cmip7_name(name: str) -> tuple[str, Optional[str]]:
+    """Split a CMIP7 table key at its last underscore, preserving underscores in the variable."""
+    variable, _, brand = name.rpartition('_')
+    return (variable, brand) if variable and brand else (name, None)
 
 
 def cmip7_brand_entry(mip_var_cfgs: dict, target_var: str, brand: str) -> dict:
@@ -1373,13 +1379,14 @@ def resolve_cmip7_brand(ds: Dataset, local_var: str, target_var: str,
 
     brands = []
     for mip_var, entry in mip_var_cfgs['variable_entry'].items():
-        if target_var != mip_var.split('_')[0]:
+        mip_target, brand = split_cmip7_name(mip_var)
+        if mip_target != target_var or brand is None:
             continue
         mip_dims = entry['dimensions']
         if isinstance(mip_dims, str):
             mip_dims = mip_dims.split()
         if var_dim_with_scalars == _cmip7_brand_expected_rank(ds, local_var, mip_dims):
-            brands.append(mip_var.split('_')[1])
+            brands.append(brand)
 
     if len(brands) == 0:
         raise ValueError(f'no {target_var} brand in the table has the {var_dim_with_scalars} '
@@ -1405,8 +1412,8 @@ def resolve_cmip7_brand(ds: Dataset, local_var: str, target_var: str,
 def cmip7_brands(mip_var_cfgs: dict, target_var: str) -> list:
     """The brands of bare variable name ``target_var`` in a CMIP7 MIP table, e.g.
     ``['tavg-h2m-hxy-u', 'tmax-h2m-hxy-u']`` for ``tas``."""
-    return [key.split('_', 1)[1] for key in mip_var_cfgs['variable_entry']
-            if key.split('_')[0] == target_var and '_' in key]
+    return [brand for name, brand in map(split_cmip7_name, mip_var_cfgs['variable_entry'])
+            if name == target_var and brand is not None]
 
 
 def resolve_input_file_brand(input_file: Union[str, Path], local_var: str, target_var: str,
@@ -1459,8 +1466,9 @@ def variable_grid_label(mip_era: str, variable_key: str, variable_entry: dict,
     :rtype: str
     """
     if mip_era.upper() == 'CMIP7':
-        brand = variable_key.split('_', 1)[1].split('-') if '_' in variable_key else []
-        if len(brand) == 4 and brand[2] == 'hm' and brand[3] not in CMIP7_ICE_SHEET_AREA_LABELS:
+        _, brand = split_cmip7_name(variable_key)
+        parts = brand.split('-') if brand else []
+        if len(parts) == 4 and parts[2] == 'hm' and parts[3] not in CMIP7_ICE_SHEET_AREA_LABELS:
             return CMIP7_MEAN_GRID_LABELS.get(region, grid_label)
         return grid_label
 

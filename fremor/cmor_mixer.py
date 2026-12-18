@@ -40,7 +40,7 @@ import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 import uuid
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Collection
 
 import cmor
 import numpy as np
@@ -53,7 +53,7 @@ from .cmor_helpers import ( from_ds_get_this, create_lev_bnds,
                             calendars_are_equivalent,
                             resolve_mip_era_table_resource, find_ps_companion, table_declares_ps,
                             resolve_cmip7_brand, resolve_input_file_brand, scalar_z_coords,
-                            scalar_wavelength_axis, cmip7_brand_entry, validate_cmip7_brand,
+                            scalar_wavelength_axis, cmip7_brand_entry, split_cmip7_name, validate_cmip7_brand,
                             variable_grid_label, is_static_file,
                             conv_bronx_to_cmip7_freq )
 from .cmor_reduce import apply_reduce, parse_varlist_value
@@ -1066,14 +1066,14 @@ def cmorize_all_variables_in_dir(vars_to_run: Dict[str, Any],
                                  exp_overrides: Optional[Dict[str, str]] = None,
                                  ocean_statics_file: Optional[str] = None,
                                  ocean_statics_dir: Optional[str] = None,
-                                 brand: Optional[str] = None) -> int:
+                                 var_brands: Optional[Dict[str, str]] = None) -> int:
     """
     CMORize all variables in a directory according to a variable mapping.
 
     :param vars_to_run: Mapping of modeler variable names to MIP table variable names.
     :type vars_to_run: dict
-    :param brand: Explicit CMIP7 brand for the single selected variable, if any.
-    :type brand: str, optional
+    :param var_brands: Explicit CMIP7 brands keyed by modeler variable name.
+    :type var_brands: dict, optional
     :param indir: Directory containing NetCDF files to process.
     :type indir: str
     :param iso_datetime_range_arr: List of ISO datetime strings to identify files.
@@ -1109,6 +1109,7 @@ def cmorize_all_variables_in_dir(vars_to_run: Dict[str, Any],
     :type ocean_statics_dir: str, optional
     :return: 0 if last file processed was successful, 1 if last file processed failed, -1 if no files were processed.
     :rtype: int
+    :raises ValueError: If an explicitly branded variable could not be processed.
 
     .. note:: Errors for individual variables are logged and processing continues (except for run_one_mode).
     """
@@ -1116,9 +1117,11 @@ def cmorize_all_variables_in_dir(vars_to_run: Dict[str, Any],
     # loop over modeler-variable:mip-variable pairs in vars_to_run
     return_status = -1
     omissions = []
+    branded_failures = []
     for local_var in vars_to_run:
         # if the target-variable is 'good', get the name of the data inside the netcdf file.
         target_var = vars_to_run[local_var]  # often equiv to local_var but not necessarily.
+        brand = (var_brands or {}).get(local_var)
         if local_var != target_var:
             fre_logger.info('local_var == %s != %s == target_var\n'
                             'modeler variable name differs from MIP table variable name.\n'
@@ -1139,6 +1142,8 @@ def cmorize_all_variables_in_dir(vars_to_run: Dict[str, Any],
             return_status = 0
         except Exception as exc:
             return_status = 1
+            if brand is not None:
+                branded_failures.append(f'{local_var!r} with brand {brand!r}: {exc}')
             fre_logger.exception('!!!EXCEPTION CAUGHT!!!')
             fre_logger.warning('this message came from within cmorize_target_var_files')
             fre_logger.warning('COULD NOT PROCESS: %s/%s...moving on', local_var, target_var)
@@ -1165,7 +1170,19 @@ def cmorize_all_variables_in_dir(vars_to_run: Dict[str, Any],
                 fre_logger.warning('    file: %s', fpath)
         fre_logger.warning('--- END OMISSION LOG ---')
 
+    if branded_failures:
+        raise ValueError(f'could not CMORize {"; ".join(branded_failures)}')
     return return_status
+
+
+def _brand_selector(name: str, bare_names: Collection[str],
+                    known_brands: set[str]) -> tuple[str, Optional[str]]:
+    """Recognize a user-supplied brand without truncating bare names that contain underscores."""
+    variable, brand = split_cmip7_name(name)
+    if brand is not None and ('-' in brand or
+                              (name.lower() not in bare_names and brand in known_brands)):
+        return variable, brand
+    return name, None
 
 
 def cmor_run_subtool(indir: str = None,
@@ -1209,7 +1226,7 @@ def cmor_run_subtool(indir: str = None,
     :type run_one_mode: bool, optional
     :param opt_var_name: If a variable list is provided, select this local variable from it and
                          preserve its MIP mapping. Without a variable list, use this name as both
-                         the input and MIP variable.
+                         the input and MIP variable. A CMIP7 ``_brand`` suffix selects that brand.
     :type opt_var_name: str, optional
     :param brand: Explicit CMIP7 brand for ``opt_var_name``'s MIP target. The input must match
                   the entry's dimensions and metadata, but may omit the area mask in ``cell_methods``.
@@ -1244,7 +1261,8 @@ def cmor_run_subtool(indir: str = None,
     :type ocean_statics_file: str, optional
     :param ocean_statics_dir: Scratch root for cached tripolar ocean statics; defaults to ``/net2/<user>``.
     :type ocean_statics_dir: str, optional
-    :raises ValueError: If required parameters are missing or inconsistent.
+    :raises ValueError: If required parameters are missing or inconsistent or an explicitly
+                       branded variable cannot be processed.
     :raises FileNotFoundError: If required files do not exist.
     :return: 0 if successful.
     :rtype: int
@@ -1332,20 +1350,21 @@ def cmor_run_subtool(indir: str = None,
     mip_fullvar_list = mip_var_cfgs['variable_entry'].keys()
     fre_logger.ddebug('the following variables were read from the table: %s', mip_fullvar_list)
 
-    # make the TABLE's variable list, and brand list (if CMIP7)
-    mip_var_list, mip_var_brand_list = None, None
+    # Make the table's unbranded variable names and known brand suffixes.
+    known_brands = set()
     if exp_cfg_mip_era == 'CMIP7':
         fre_logger.warning('cmip7 capabilities in-development now. extracting brands from variables '
                            'within MIP cmor table configs')
-        mip_var_list = [ var.split('_')[0] for var in mip_fullvar_list ]
-        mip_var_brand_list = [ var.split('_')[1] for var in mip_fullvar_list ]
-
-    elif exp_cfg_mip_era in ['CMIP6', 'CMIP6PLUS']:
-        mip_var_list = mip_fullvar_list
+        mip_names_and_brands = [split_cmip7_name(var) for var in mip_fullvar_list]
+        mip_var_list = dict.fromkeys(name for name, _ in mip_names_and_brands)
+        known_brands = {suffix for _, suffix in mip_names_and_brands if suffix is not None}
+    else:
+        mip_var_list = dict.fromkeys(mip_fullvar_list)
 
     fre_logger.ddebug('list of table variables we will process = \n %s', mip_var_list)
-    if mip_var_brand_list is not None:
-        fre_logger.ddebug('the following brands were extracted from the variables: %s', mip_var_brand_list)
+    if known_brands:
+        fre_logger.ddebug('the following brands were extracted from the variables: %s', known_brands)
+    mip_var_by_lower = {mip_var.lower(): mip_var for mip_var in mip_var_list}
 
     # open USER input variable list, no brands required regardless of CMIP6/7
     # these are largely for targeting GFDL's input files and reading them
@@ -1358,21 +1377,27 @@ def cmor_run_subtool(indir: str = None,
         raw_var_list = get_json_file_data(json_var_list)
         fre_logger.debug('var_list is = \n %s', raw_var_list)
 
-    # a value is either the MIP variable name, or {"name": ..., "reduce": ...} (see cmor_reduce)
-    var_list, var_reduce = {}, {}
+    # A value names the MIP target (with or without a brand) and may include a reduction.
+    var_list, var_reduce, listed_brands = {}, {}, {}
     for local_var, value in raw_var_list.items():
         try:
-            var_list[local_var], reduce = parse_varlist_value(value)
+            name, reduce = parse_varlist_value(value)
         except ValueError as exc:
             raise ValueError(f'invalid entry for {local_var} in {json_var_list}: {exc}') from exc
+        var_list[local_var], suffix = _brand_selector(name, mip_var_by_lower.keys(), known_brands)
+        if suffix is not None:
+            listed_brands[local_var] = suffix
         if reduce is not None:
             var_reduce[local_var] = reduce
 
     # CHECK that the user's input variables make sense against those in the targeted table
     # if the check(s) pass, the final list of variables to run is stored in vars_to_run
     vars_to_run = {}
-    mip_var_by_lower = {mip_var.lower(): mip_var for mip_var in mip_var_list}
+    var_brands = {}
     if opt_var_name:
+        bare_names = ({local.lower() for local in var_list} if json_var_list is not None
+                      else mip_var_by_lower.keys())
+        opt_var_name, inline_brand = _brand_selector(opt_var_name, bare_names, known_brands)
         if json_var_list is not None:
             local_matches = [local_var for local_var in var_list
                              if local_var.lower() == opt_var_name.lower()]
@@ -1386,23 +1411,35 @@ def cmor_run_subtool(indir: str = None,
             local_var = opt_var_name
             mapped_target = opt_var_name
 
+        selected_brands = {choice for choice in (brand, inline_brand, listed_brands.get(local_var))
+                           if choice is not None}
+        if len(selected_brands) > 1:
+            raise ValueError(f'conflicting CMIP7 brands for {local_var!r}: {", ".join(sorted(selected_brands))}')
+        if selected_brands:
+            var_brands[local_var] = selected_brands.pop()
         target_var = mip_var_by_lower.get(mapped_target.lower())
-        if target_var is None:
+        if target_var is None and local_var not in var_brands:
             raise ValueError(f'opt_var_name {opt_var_name!r} maps to {mapped_target!r}, '
                              'which is not contained in the target MIP table')
-        if brand is not None:
-            cmip7_brand_entry(mip_var_cfgs, target_var, brand)
-        vars_to_run[local_var] = target_var
+        vars_to_run[local_var] = target_var or mapped_target
     else:
         for local_var, target_var in var_list.items():
-            if target_var not in mip_var_list: #mip_var_cfgs['variable_entry']:
+            if local_var in listed_brands:
+                var_brands[local_var] = listed_brands[local_var]
+            elif target_var not in mip_var_list:
                 fre_logger.warning('skipping local_var = %s /\n'
                                    'target_var = %s\n'
                                    'target_var not found in CMOR variable group', local_var, target_var)
                 continue
 
-            fre_logger.info('%s found in %s', target_var, Path(json_table_config).name)
             vars_to_run[local_var] = target_var
+
+    if var_brands and exp_cfg_mip_era != 'CMIP7':
+        raise ValueError('a brand override is only supported for CMIP7')
+    for local_var, selected_brand in var_brands.items():
+        cmip7_brand_entry(mip_var_cfgs, vars_to_run[local_var], selected_brand)
+    for target_var in vars_to_run.values():
+        fre_logger.info('%s found in %s', target_var, Path(json_table_config).name)
 
     if var_reduce:
         fre_logger.info('reduce methods: %s', var_reduce)
@@ -1429,7 +1466,11 @@ def cmor_run_subtool(indir: str = None,
     # if the table maps a ps variable, CMORize it first and use it as the surface-pressure
     # companion for the table's hybrid-sigma variables. the user is responsible for the mapping.
     if static_file is None and table_declares_ps(mip_var_cfgs):
-        ps_local_vars = [local_var for local_var, target in var_list.items() if target == 'ps']
+        ps_local_vars = [
+            local_var for local_var, target in var_list.items()
+            if target == 'ps' and (local_var not in listed_brands or
+                                   f'ps_{listed_brands[local_var]}' in mip_fullvar_list)
+        ]
         if ps_source is None and ps_local_vars:
             if len(ps_local_vars) > 1:
                 fre_logger.warning('multiple local variables map to ps: %s, using %s',
@@ -1483,4 +1524,4 @@ def cmor_run_subtool(indir: str = None,
                                          static_file=static_file, exp_overrides=exp_overrides,
                                          ocean_statics_file=ocean_statics_file,
                                          ocean_statics_dir=ocean_statics_dir,
-                                         brand=brand )
+                                         var_brands=var_brands )

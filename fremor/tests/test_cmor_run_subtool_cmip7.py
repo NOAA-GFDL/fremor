@@ -453,10 +453,11 @@ def _make_cmip7_plev19_wind(tmp_path):
     }
 
 
-def test_explicit_brand_cmorizes_plev19_without_input_mask(cmip7_plev19_wind, caplog, tmp_path):
+@pytest.mark.parametrize('selection', ['flag', 'inline', 'inline_no_varlist', 'varlist', 'varlist_batch'])
+def test_explicit_brand_cmorizes_plev19_without_input_mask(cmip7_plev19_wind, caplog, tmp_path,
+                                                          selection):
     """An explicit p19 brand recovers monthly ua without editing the pp file."""
     input_file, values, run_kwargs = cmip7_plev19_wind
-    original = input_file.read_bytes()
     assert cmor_run_subtool(**run_kwargs) == 1
     assert 'none survived disambiguation filtering' in caplog.text
 
@@ -466,7 +467,26 @@ def test_explicit_brand_cmorizes_plev19_without_input_mask(cmip7_plev19_wind, ca
     exp_config.write_text(json.dumps(config), encoding='utf-8')
     run_kwargs['json_exp_config'] = str(exp_config)
     brand = 'tavg-p19-hxy-air'
-    assert cmor_run_subtool(**run_kwargs, brand=brand) == 0
+    if selection in ('inline', 'inline_no_varlist'):
+        alias = 'wind_u' if selection == 'inline' else 'ua'
+        with netCDF4.Dataset(input_file, 'r+') as ds:
+            ds.renameVariable('ucomp', alias)
+        input_file = input_file.rename(input_file.with_name(f'atmos_cmip.186901-186902.{alias}.nc'))
+        run_kwargs['opt_var_name'] = f'{alias}_{brand}'
+        if selection == 'inline':
+            Path(run_kwargs['json_var_list']).write_text('{"wind_u": "ua"}', encoding='utf-8')
+        else:
+            run_kwargs['json_var_list'] = None
+    elif selection in ('varlist', 'varlist_batch'):
+        Path(run_kwargs['json_var_list']).write_text(
+            json.dumps({'ucomp': f'ua_{brand}'}), encoding='utf-8')
+        if selection == 'varlist_batch':
+            run_kwargs['opt_var_name'] = None
+    else:
+        run_kwargs['brand'] = brand
+
+    original = input_file.read_bytes()
+    assert cmor_run_subtool(**run_kwargs) == 0
     outputs = list(Path(run_kwargs['outdir']).rglob('*.nc'))
     assert len(outputs) == 1
     assert outputs[0].name.startswith(f'ua_{brand}_')
@@ -477,7 +497,7 @@ def test_explicit_brand_cmorizes_plev19_without_input_mask(cmip7_plev19_wind, ca
     assert input_file.read_bytes() == original
 
     caplog.clear()
-    assert cmor_run_subtool(**run_kwargs, brand=brand, skip_existing=True) == 0
+    assert cmor_run_subtool(**run_kwargs, skip_existing=True) == 0
     assert 'skipped 1 of 1 input file(s)' in caplog.text
 
 
@@ -495,7 +515,8 @@ def test_explicit_brand_rejects_incompatible_input(cmip7_plev19_wind, caplog,
     input_file, _, run_kwargs = cmip7_plev19_wind
     with netCDF4.Dataset(input_file, 'r+') as ds:
         ds['ucomp'].setncatts(attrs)
-    assert cmor_run_subtool(**run_kwargs, brand=brand) == 1
+    with pytest.raises(ValueError, match=message):
+        cmor_run_subtool(**run_kwargs, brand=brand)
     assert message in caplog.text
     assert not list(Path(run_kwargs['outdir']).rglob('*.nc'))
 
@@ -505,26 +526,91 @@ def test_explicit_brand_does_not_relabel_incompatible_units(cmip7_plev19_wind):
     input_file, _, run_kwargs = cmip7_plev19_wind
     with netCDF4.Dataset(input_file, 'r+') as ds:
         ds['ucomp'].units = 'K'
-    assert cmor_run_subtool(**run_kwargs, brand='tavg-p19-hxy-air') == 1
+    with pytest.raises(ValueError, match='could not CMORize'):
+        cmor_run_subtool(**run_kwargs, brand='tavg-p19-hxy-air')
     outdir = Path(run_kwargs['outdir'])
     assert not list(outdir.glob('CMIP/**/*.nc'))
     assert any('cmor and user units are incompatible' in log.read_text(encoding='utf-8')
                for log in (outdir / 'CMOR_tmp').rglob('*.log'))
 
 
-def test_explicit_brand_rejects_unknown_table_entry(cmip7_plev19_wind):
+@pytest.mark.parametrize('selection', ['flag', 'inline', 'varlist'])
+def test_explicit_brand_rejects_unknown_table_entry(cmip7_plev19_wind, selection):
     """Reject a variable/brand pair not declared by the selected MIP table."""
     _, _, run_kwargs = cmip7_plev19_wind
+    brand = 'tavg-p99-hxy-air'
+    if selection == 'flag':
+        run_kwargs['brand'] = brand
+    elif selection == 'inline':
+        run_kwargs['opt_var_name'] = f'ucomp_{brand}'
+    else:
+        Path(run_kwargs['json_var_list']).write_text(
+            json.dumps({'ucomp': f'ua_{brand}'}), encoding='utf-8')
+        run_kwargs['opt_var_name'] = None
     with pytest.raises(ValueError, match='ua_tavg-p99-hxy-air.*not in the target MIP table'):
-        cmor_run_subtool(**run_kwargs, brand='tavg-p99-hxy-air')
+        cmor_run_subtool(**run_kwargs)
 
 
 def test_explicit_brand_reports_missing_input_variable_files(cmip7_plev19_wind, caplog):
     """Do not report a successful retry when only unrelated files are present."""
     input_file, _, run_kwargs = cmip7_plev19_wind
     input_file.rename(input_file.with_name('atmos_cmip.186901-186902.other.nc'))
-    assert cmor_run_subtool(**run_kwargs, brand='tavg-p19-hxy-air') == 1
+    with pytest.raises(ValueError, match="no input files for 'ucomp'"):
+        cmor_run_subtool(**run_kwargs, brand='tavg-p19-hxy-air')
     assert "no input files for 'ucomp'" in caplog.text
+
+
+@pytest.mark.parametrize('bad_input', [False, True])
+def test_varlist_applies_brand_and_reduction_per_variable(cmip7_plev19_wind, monkeypatch, bad_input):
+    """A pinned source does not select the brand of any other mappings in a bulk run."""
+    _, _, run_kwargs = cmip7_plev19_wind
+    run_kwargs['opt_var_name'] = None
+    Path(run_kwargs['json_var_list']).write_text(json.dumps({
+        'wind_u': 'eastward_wind_tavg-p19-hxy-air',
+        'wind_v': {'name': 'va_tavg-p39-hy-air', 'reduce': 'zonal_mean'},
+        'temp': 'ta',
+    }), encoding='utf-8')
+    load_json = cmor_mixer.get_json_file_data
+
+    def load_test_table(path):
+        data = load_json(path)
+        if Path(path).name == 'CMIP7_atmos.json':
+            entries = data['variable_entry']
+            entries['eastward_wind_tavg-p19-hxy-air'] = entries.pop('ua_tavg-p19-hxy-air')
+        return data
+
+    monkeypatch.setattr(cmor_mixer, 'get_json_file_data', load_test_table)
+    seen = []
+
+    def cmorize(_indir, target_var, local_var, *_args, brand=None, reduce=None, **_kwargs):
+        seen.append((local_var, target_var, brand, reduce))
+        if bad_input and local_var == 'wind_u':
+            raise ValueError('incompatible input')
+
+    monkeypatch.setattr(cmor_mixer, 'cmorize_target_var_files', cmorize)
+    if bad_input:
+        with pytest.raises(ValueError, match="'wind_u' with brand 'tavg-p19-hxy-air': incompatible input"):
+            cmor_run_subtool(**run_kwargs)
+    else:
+        assert cmor_run_subtool(**run_kwargs) == 0
+    assert seen == [
+        ('wind_u', 'eastward_wind', 'tavg-p19-hxy-air', None),
+        ('wind_v', 'va', 'tavg-p39-hy-air', 'zonal_mean'),
+        ('temp', 'ta', None, None),
+    ]
+
+
+@pytest.mark.parametrize('source', ['flag', 'varlist'])
+def test_explicit_brand_rejects_conflicting_selections(cmip7_plev19_wind, source):
+    """Two explicit sources must not silently override one another."""
+    _, _, run_kwargs = cmip7_plev19_wind
+    run_kwargs['opt_var_name'] = 'ucomp_tavg-p39-hy-air'
+    if source == 'flag':
+        run_kwargs['brand'] = 'tavg-p19-hxy-air'
+    else:
+        Path(run_kwargs['json_var_list']).write_text('{"ucomp": "ua_tavg-p19-hxy-air"}', encoding='utf-8')
+    with pytest.raises(ValueError, match="conflicting CMIP7 brands for 'ucomp'"):
+        cmor_run_subtool(**run_kwargs)
 
 
 @pytest.mark.parametrize('mip_era', ['CMIP6', 'cmip6plus'])
