@@ -105,6 +105,10 @@ When a test uses ``monkeypatch`` or ``unittest.mock.patch``, patch the name in t
 looks it up, not in a re-export module. For example, patch ``fremor.run_inputs.get_json_file_data``
 (where ``cmor_run_subtool``'s input helpers call it) rather than ``fremor.cmor_helpers.get_json_file_data``;
 patching the re-export only replaces the name in ``cmor_helpers``, so the code under test never sees it.
+Likewise, patch ``fremor.cmor_mixer.rewrite_netcdf_file_var`` (not ``fremor.cmor_rewrite``) to stub
+or wrap per-file CMORization in ``fremor run`` tests, because ``cmor_mixer`` imports and calls it.
+Moved code also logs under its new module's logger (e.g. ``fremor.cmor_rewrite`` or
+``fremor.rewrite_inputs``), so ``caplog`` filters must use that name.
 
 
 Testing Your Local Changes
