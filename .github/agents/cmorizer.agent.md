@@ -113,7 +113,8 @@ Use this for detailed CMOR library error output and tight debugging loops.
 | File | Purpose |
 |---|---|
 | `fremor/cmor_yamler.py` | `cmor_yaml_subtool` — iterates (table, component) pairs, calls `cmor_run_subtool` |
-| `fremor/cmor_mixer.py` | `cmor_run_subtool`, `cmorize_all_variables_in_dir`, `rewrite_netcdf_file_var` — CMOR calls |
+| `fremor/cmor_mixer.py` | `cmor_run_subtool`, `cmorize_all_variables_in_dir`, `cmorize_target_var_files` — loops over variables and files |
+| `fremor/cmor_rewrite.py` | `rewrite_netcdf_file_var` — CMOR calls for one input file; input reading in `fremor/rewrite_inputs.py` |
 | `fremor/run_inputs.py` | `cmor_run_subtool` input checks, variable list / MIP table reconciliation |
 | `fremor/brands.py` | `filter_brands()`, `resolve_cmip7_brand()` — CMIP7 brand resolution |
 | `exp_config.json` | CMOR experiment config (mip_era, calendar, source_id, etc.) — generated in working dir |

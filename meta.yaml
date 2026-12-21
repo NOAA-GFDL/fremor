@@ -47,7 +47,9 @@ test:
     - fremor.cmor_helpers
     - fremor.cmor_init
     - fremor.cmor_mixer
+    - fremor.cmor_rewrite
     - fremor.cmor_yamler
+    - fremor.rewrite_inputs
   commands:
     - fremor --help
     - fremor config --help

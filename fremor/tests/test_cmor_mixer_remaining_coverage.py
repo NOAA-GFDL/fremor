@@ -7,7 +7,7 @@ from pathlib import Path
 import netCDF4
 import pytest
 
-from fremor import cmor_mixer
+from fremor import cmor_mixer, cmor_rewrite
 from fremor.tests.conftest import (
     CMIP6_TABLE_CONFIG,
     _CMIP6_EXP_CONFIG_DATA,
@@ -81,7 +81,7 @@ def _rewrite_input(input_path, exp_config, local_var='tas', target_var='tas', di
             }
         }
     }
-    return cmor_mixer.rewrite_netcdf_file_var(
+    return cmor_rewrite.rewrite_netcdf_file_var(
         mip_var_cfgs=mip_var_cfgs,
         local_var=local_var,
         netcdf_file=str(input_path),
@@ -98,7 +98,7 @@ def _replace_axes_with_ids(monkeypatch):
         calls.append((name, kwargs))
         return len(calls)
 
-    monkeypatch.setattr(cmor_mixer.cmor, 'axis', fake_axis)
+    monkeypatch.setattr(cmor_rewrite.cmor, 'axis', fake_axis)
     return calls
 
 
@@ -111,8 +111,8 @@ def test_rewrite_warns_when_time_calendar_is_missing(tmp_path, monkeypatch, capl
     def stop_setup(**_kwargs):
         raise _StopBeforeCmor
 
-    monkeypatch.setattr(cmor_mixer.cmor, 'setup', stop_setup)
-    with caplog.at_level('WARNING', logger='fremor.cmor_mixer'):
+    monkeypatch.setattr(cmor_rewrite.cmor, 'setup', stop_setup)
+    with caplog.at_level('WARNING', logger='fremor.rewrite_inputs'):
         with pytest.raises(_StopBeforeCmor):
             _rewrite_input(input_path, exp_config)
 
@@ -151,7 +151,7 @@ def test_rewrite_reports_unusable_depth_bounds(tmp_path, monkeypatch):
         with pytest.raises(KeyError, match='input data have vertical level boundaries'):
             _rewrite_input(input_path, exp_config, dimensions=['time', 'z_l'])
     finally:
-        cmor_mixer.cmor.close()
+        cmor_rewrite.cmor.close()
 
 
 def test_rewrite_requires_hybrid_surface_pressure_file(tmp_path, monkeypatch):
@@ -165,7 +165,7 @@ def test_rewrite_requires_hybrid_surface_pressure_file(tmp_path, monkeypatch):
         with pytest.raises(FileNotFoundError, match='no surface-pressure.*file found'):
             _rewrite_input(input_path, exp_config, dimensions=['time', 'lev'])
     finally:
-        cmor_mixer.cmor.close()
+        cmor_rewrite.cmor.close()
 
 
 def test_rewrite_rejects_pressure_file_without_requested_variable(tmp_path, monkeypatch):
@@ -182,7 +182,7 @@ def test_rewrite_rejects_pressure_file_without_requested_variable(tmp_path, monk
         with pytest.raises(KeyError, match='surface-pressure variable ps not found'):
             _rewrite_input(input_path, exp_config, dimensions=['time', 'lev'])
     finally:
-        cmor_mixer.cmor.close()
+        cmor_rewrite.cmor.close()
 
 
 def test_rewrite_rejects_pressure_time_length_mismatch(tmp_path, monkeypatch):
@@ -199,7 +199,7 @@ def test_rewrite_rejects_pressure_time_length_mismatch(tmp_path, monkeypatch):
         with pytest.raises(ValueError, match='does not match'):
             _rewrite_input(input_path, exp_config, dimensions=['time', 'lev'])
     finally:
-        cmor_mixer.cmor.close()
+        cmor_rewrite.cmor.close()
 
 
 def test_cmorize_rejects_static_file_without_local_variable(tmp_path):
@@ -318,7 +318,8 @@ def test_cmorize_failure_does_not_print_stale_cmor_log(
 
     monkeypatch.setattr(cmor_mixer, 'rewrite_netcdf_file_var', fail_rewrite)
 
-    with caplog.at_level('INFO', logger='fremor.cmor_mixer'):
+    # the CMOR logfile is printed by cmor_rewrite, the failure by cmor_mixer
+    with caplog.at_level('INFO', logger='fremor'):
         with pytest.raises(RuntimeError, match='brand resolution failed'):
             cmor_mixer.cmorize_target_var_files(
                 indir=str(indir),
@@ -390,14 +391,14 @@ def test_rewrite_uses_no_bounds_axes_and_warns_for_missing_calendar(
     def stop_after_axes(*_args, **_kwargs):
         raise _StopAfterAxes
 
-    monkeypatch.setattr(cmor_mixer.cmor, 'variable', stop_after_axes)
+    monkeypatch.setattr(cmor_rewrite.cmor, 'variable', stop_after_axes)
     try:
-        with caplog.at_level('WARNING', logger='fremor.cmor_mixer'):
+        with caplog.at_level('WARNING', logger='fremor.rewrite_inputs'):
             with pytest.raises(_StopAfterAxes):
                 _rewrite_input(
                     input_path, exp_config, dimensions=['longitude', 'latitude', 'time'])
     finally:
-        cmor_mixer.cmor.close()
+        cmor_rewrite.cmor.close()
 
     axis_calls = dict(axes)
     assert {'latitude', 'longitude', 'time'} <= set(axis_calls)
@@ -409,7 +410,7 @@ def test_rewrite_uses_no_bounds_axes_and_warns_for_missing_calendar(
 def test_real_cmorization_retries_time_axis_without_bounds(
         cli_sos_nc_file, tmp_path, monkeypatch, caplog):
     ''' if CMOR rejects time bounds, retry the same real axis with no bounds '''
-    real_axis = cmor_mixer.cmor.axis
+    real_axis = cmor_rewrite.cmor.axis
     rejected_once = False
 
     def reject_first_bounded_time_axis(name, **kwargs):
@@ -419,15 +420,15 @@ def test_real_cmorization_retries_time_axis_without_bounds(
             raise ValueError('test rejects the first bounded time axis')
         return real_axis(name, **kwargs)
 
-    monkeypatch.setattr(cmor_mixer.cmor, 'axis', reject_first_bounded_time_axis)
+    monkeypatch.setattr(cmor_rewrite.cmor, 'axis', reject_first_bounded_time_axis)
     outdir = tmp_path / 'out'
 
     try:
-        with caplog.at_level('INFO', logger='fremor.cmor_mixer'):
+        with caplog.at_level('INFO', logger='fremor.cmor_rewrite'):
             result = _run_sos_cmorization(
                 tmp_path, cli_sos_nc_file, outdir, expected_result=1)
     finally:
-        cmor_mixer.cmor.close()
+        cmor_rewrite.cmor.close()
 
     assert result == 1
     assert rejected_once

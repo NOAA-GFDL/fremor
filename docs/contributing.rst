@@ -68,8 +68,10 @@ Package Layout
    * - ``fremor yaml``
      - ``fremor/cmor_yamler.py``
    * - ``fremor run``
-     - ``fremor/cmor_mixer.py`` (CMOR calls), with input checks and variable-list / MIP-table
-       reconciliation in ``fremor/run_inputs.py``
+     - ``fremor/cmor_mixer.py`` (loops over variables and files), with input checks and
+       variable-list / MIP-table reconciliation in ``fremor/run_inputs.py``. Each input file is
+       CMORized by ``fremor/cmor_rewrite.py`` (CMOR calls), which reads the input file's
+       coordinates through ``fremor/rewrite_inputs.py`` (no CMOR calls)
    * - ``fremor check``
      - ``fremor/check/`` package (entry point in ``subtool.py``)
    * - ``fremor map``
@@ -217,7 +219,7 @@ object in ``fremor/__init__.py``. Adjust it back to the default verbosity level 
 a merge.
 
 For CMOR rewrite debugging specifically, ``-v`` is enough to trigger the post-close
-CMOR logfile re-read in ``fremor.cmor_mixer``; use ``-vvv`` only when you also need
+CMOR logfile re-read in ``fremor.cmor_rewrite``; use ``-vvv`` only when you also need
 the larger data-structure dumps emitted at ``DDEBUG``.
 
 
