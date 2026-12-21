@@ -303,7 +303,7 @@ def read_vertical_coords(src: InputVar, local_var: str, expected_mip_coord_dims:
     :type src: InputVar
     :param local_var: Modeler's variable name.
     :type local_var: str
-    :param expected_mip_coord_dims: The MIP table entry's dimensions, see ``expected_mip_coord_dims``.
+    :param expected_mip_coord_dims: The MIP table entry's dimensions, see ``mip_table_coord_dims``.
     :type expected_mip_coord_dims: str or list or None
     :raises ValueError: If the vertical dimension is not supported.
     :return: The vertical dimension (0 if none), levels and units.
