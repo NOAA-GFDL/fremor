@@ -35,9 +35,10 @@ _INSPECTION_ERROR = object()
 def _scalar_vertical_token(dataset: Dataset, local_var: str, mip_vert_tokens: Sequence) -> Optional[str]:
     """Detect a scalar (0-dim) Z-coordinate referenced via local_var's 'coordinates' attribute
     (e.g. FRE pp output's generic 'height' coordinate for a 2m variable) -- the same case
-    cmor_mixer.py's own scalar-Z-coordinate detection (scalar_z_coords) handles at CMORization
-    time. Such a coordinate isn't named after its MIP-table token, so -- exactly like
-    cmor_mixer does via expected_mip_coord_dims -- the matching token is inferred from
+    the CMORization path's own scalar-Z-coordinate detection (scalar_z_coords, called from
+    rewrite_inputs.open_input) handles. Such a coordinate isn't named after its MIP-table
+    token, so -- exactly like rewrite_inputs.read_vertical_coords does via
+    mip_table_coord_dims -- the matching token is inferred from
     `mip_vert_tokens` (the table's own declared dims) rather than the coordinate's own name.
     Returns None if no scalar Z-coordinate is found, or none of mip_vert_tokens names a
     recognized scalar-coordinate-style token."""

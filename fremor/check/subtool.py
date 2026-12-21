@@ -23,6 +23,194 @@ from .report import EXP_CONFIG_REPORT_KEY, build_table_report
 fre_logger = logging.getLogger(__name__)
 
 
+def _select_table_targets(yamlfile: str, table_targets: list,
+                          table_patterns: Sequence[str]) -> tuple:
+    """The enabled table targets matching `table_patterns`, and their sorted table names.
+    Reports how many matching tables are disabled.
+
+    :param yamlfile: path to the CMOR YAML file, for error messages.
+    :param table_targets: the yaml's table targets.
+    :param table_patterns: glob-style table name patterns; empty selects every table.
+    :raises ValueError: if there are no table targets, or none match `table_patterns`.
+    :return: (selected table targets, sorted table names).
+    """
+    all_table_names = sorted({table_target['table_name'] for table_target in table_targets})
+    if not all_table_names:
+        raise ValueError(f'no table_targets found in {yamlfile}')
+
+    requested_table_names = select_table_names(all_table_names, table_patterns)
+    if not requested_table_names:
+        raise ValueError(
+            f'no table_targets in {yamlfile} matched table_patterns {list(table_patterns)}')
+
+    selected_table_targets = [
+        table_target for table_target in table_targets
+        if table_target['table_name'] in requested_table_names and
+        not table_target.get('disabled')
+    ]
+    table_names = sorted({
+        table_target['table_name'] for table_target in selected_table_targets
+    })
+    disabled_count = len(requested_table_names) - len(table_names)
+    if disabled_count:
+        click.echo(
+            f'skipping {disabled_count} disabled MIP table(s)',
+            err=True,
+        )
+    return selected_table_targets, table_names
+
+
+def _log_check_plan(selected_table_targets: list, table_names: list, check_staging: bool,
+                    check_dims: bool, check_attrs: bool, check_range: bool) -> None:
+    """Log what is about to be loaded, and warn about the slow per-variable file checks.
+
+    :param selected_table_targets: the table targets to check.
+    :param table_names: the names of the MIP tables to check.
+    :param check_staging: whether the staging check is enabled.
+    :param check_dims: whether the dimension check is enabled.
+    :param check_attrs: whether the attrs check is enabled.
+    :param check_range: whether the range check is enabled.
+    """
+    varlist_count = sum(
+        len(table_target.get('target_components') or [])
+        for table_target in selected_table_targets
+    )
+    fre_logger.info(
+        'loading %s variable list(s) for %s MIP table(s)...',
+        varlist_count, len(table_names),
+    )
+    if check_staging:
+        fre_logger.warning(
+            'staging checks query archive metadata for each mapped variable; '
+            'dmls and network filesystems may respond slowly...',
+        )
+    if check_dims:
+        fre_logger.info(
+            'dimension checks open one NetCDF header per mapped variable...',
+        )
+    if check_attrs:
+        fre_logger.info(
+            'attrs checks open one NetCDF header per mapped variable...',
+        )
+    if check_range:
+        fre_logger.info(
+            'range checks read a full file\'s data values per mapped variable '
+            'and can be VERY SLOW for large/high-frequency fields; files still offline '
+            '(not staged) are skipped rather than triggering a tape retrieval...',
+        )
+
+
+def _index_existing_output(outdir: str) -> list:
+    """Index the output files CMOR has already written under `outdir`, logging the count.
+
+    :param outdir: the yaml's output directory.
+    """
+    fre_logger.info('indexing existing output under %s...', outdir)
+    output_files_index = index_output_files(outdir)
+    fre_logger.info(
+        'found %s existing output file(s) under %s',
+        len(output_files_index), outdir,
+    )
+    return output_files_index
+
+
+def _grid_check_context(exp_json: Optional[str], mip_tables_dir: str, mip_era: str) -> tuple:
+    """What the CMIP7 grid-label check needs from the experiment config and MIP tables: the
+    experiment's grid label, the grid controlled vocabulary and the EMD grid-cells directory.
+
+    :param exp_json: path to the yaml's experiment config, if any.
+    :param mip_tables_dir: the MIP tables directory.
+    :param mip_era: the MIP era.
+    :return: (exp_grid_label, grid_cv, grid_cells_dir).
+    """
+    exp_config_data = {}
+    try:
+        exp_config_data = get_json_file_data(exp_json) if exp_json else {}
+    except (OSError, ValueError):
+        fre_logger.warning('could not read exp_json %s for the grid-label check', exp_json)
+    exp_grid_label = exp_config_data.get('grid_label')
+    grid_cv, _cv_path = load_cv(mip_tables_dir, exp_config_data, mip_era)
+    grid_cells_dir = find_emd_grid_cells_dir(mip_tables_dir)
+    return exp_grid_label, grid_cv, grid_cells_dir
+
+
+def _check_detail(check_staging: bool, check_dims: bool, check_output: bool,
+                  check_attrs: bool, check_range: bool) -> str:
+    """Describe the checks run on each table, for the per-table progress log.
+
+    :param check_staging: whether the staging check is enabled.
+    :param check_dims: whether the dimension check is enabled.
+    :param check_output: whether the output check is enabled.
+    :param check_attrs: whether the attrs check is enabled.
+    :param check_range: whether the range check is enabled.
+    """
+    check_detail = 'mapping coverage'
+    enabled_checks = [name for name, enabled in (
+        ('staging', check_staging), ('dimensions', check_dims), ('output', check_output),
+        ('attrs', check_attrs), ('range', check_range)) if enabled]
+    if enabled_checks:
+        check_detail += f" and {'/'.join(enabled_checks)} input-file checks"
+    return check_detail
+
+
+def _table_ps_fallback(table_target: Optional[dict], table_targets: list,
+                       pp_dir: str) -> Optional[dict]:
+    """The named surface-pressure source for a table target with a configured frequency, or
+    None.
+
+    :param table_target: the table target being checked, if any.
+    :param table_targets: all of the yaml's table targets.
+    :param pp_dir: the yaml's pp directory.
+    """
+    has_configured_freq = table_target is not None and (
+        table_target.get('freq') or any(
+            component.get('freq') for component in table_target.get('target_components') or []
+        )
+    )
+    if not has_configured_freq:
+        return None
+    return resolve_named_ps_source(table_target, table_targets, pp_dir, table_target.get('freq'))
+
+
+def _table_grid_check(table_target: Optional[dict], grid_context: Optional[tuple]) -> Optional[dict]:
+    """The grid-label check for one table: the label CMOR will write, from the table target's
+    gridding block else the experiment config, and its spec -- or None if not checked.
+
+    :param table_target: the table target being checked, if any.
+    :param grid_context: see ``_grid_check_context``, or None when the grid check is off.
+    """
+    if grid_context is None:
+        return None
+    exp_grid_label, grid_cv, grid_cells_dir = grid_context
+    grid_label = ((table_target or {}).get('gridding') or {}).get('grid_label') or exp_grid_label
+    if not grid_label:
+        return None
+    return {'grid_label': grid_label, 'spec': grid_label_spec(grid_label, grid_cv, grid_cells_dir)}
+
+
+def _emit_report(report: dict, json_output: bool, output_report: Optional[str],
+                 show_mapped: bool, show_unmapped: bool, show_multi_mapped: bool) -> None:
+    """Print the report as JSON or text, and optionally also write it as JSON to a file.
+
+    :param report: the full check report.
+    :param json_output: if True, print JSON instead of the text summary.
+    :param output_report: optional path to also write the JSON report to.
+    :param show_mapped: as for ``print_report``.
+    :param show_unmapped: as for ``print_report``.
+    :param show_multi_mapped: as for ``print_report``.
+    """
+    if json_output:
+        click.echo(json.dumps(report, indent=2)) # leave this as click.echo
+    else:
+        print_report(report, show_mapped=show_mapped,
+                     show_unmapped=show_unmapped, show_multi_mapped=show_multi_mapped)
+
+    if output_report is not None:
+        with open(output_report, 'w', encoding='utf-8') as handle:
+            json.dump(report, handle, indent=2)
+        fre_logger.info('wrote check report to %s', output_report)
+
+
 def cmor_check_subtool(
         yamlfile: str,
         table_patterns: Sequence[str] = (),
@@ -152,64 +340,11 @@ def cmor_check_subtool(
             f'--check-outputs requested but {yamlfile} has no directories.outdir set; '
             'nothing to check produced output against.')
 
-    all_table_names = sorted({table_target['table_name'] for table_target in table_targets})
-    if not all_table_names:
-        raise ValueError(f'no table_targets found in {yamlfile}')
-
-    requested_table_names = select_table_names(all_table_names, table_patterns)
-    if not requested_table_names:
-        raise ValueError(
-            f'no table_targets in {yamlfile} matched table_patterns {list(table_patterns)}')
-
-    selected_table_targets = [
-        table_target for table_target in table_targets
-        if table_target['table_name'] in requested_table_names and
-        not table_target.get('disabled')
-    ]
-    table_names = sorted({
-        table_target['table_name'] for table_target in selected_table_targets
-    })
-    disabled_count = len(requested_table_names) - len(table_names)
-    if disabled_count:
-        click.echo(
-            f'skipping {disabled_count} disabled MIP table(s)',
-            err=True,
-        )
-    varlist_count = sum(
-        len(table_target.get('target_components') or [])
-        for table_target in selected_table_targets
-    )
-    fre_logger.info(
-        'loading %s variable list(s) for %s MIP table(s)...',
-        varlist_count, len(table_names),
-    )
-    if check_staging:
-        fre_logger.warning(
-            'staging checks query archive metadata for each mapped variable; '
-            'dmls and network filesystems may respond slowly...',
-        )
-    if check_dims:
-        fre_logger.info(
-            'dimension checks open one NetCDF header per mapped variable...',
-        )
-    if check_attrs:
-        fre_logger.info(
-            'attrs checks open one NetCDF header per mapped variable...',
-        )
-    if check_range:
-        fre_logger.info(
-            'range checks read a full file\'s data values per mapped variable '
-            'and can be VERY SLOW for large/high-frequency fields; files still offline '
-            '(not staged) are skipped rather than triggering a tape retrieval...',
-        )
-    output_files_index = []
-    if check_output:
-        fre_logger.info('indexing existing output under %s...', outdir)
-        output_files_index = index_output_files(outdir)
-        fre_logger.info(
-            'found %s existing output file(s) under %s',
-            len(output_files_index), outdir,
-        )
+    selected_table_targets, table_names = _select_table_targets(yamlfile, table_targets,
+                                                                table_patterns)
+    _log_check_plan(selected_table_targets, table_names, check_staging, check_dims,
+                    check_attrs, check_range)
+    output_files_index = _index_existing_output(outdir) if check_output else []
     report = {}
     exp_json = cmor_yaml_ctx.get('exp_json')
     if check_exp_config:
@@ -218,17 +353,9 @@ def cmor_check_subtool(
 
     # CMIP7 grid-label check, run alongside the dims check: the label CMOR will write comes from
     # each table target's gridding block, else from the experiment config
-    exp_grid_label, grid_cv, grid_cells_dir = None, None, None
-    check_grid = check_dims and str(mip_era).upper() == 'CMIP7'
-    if check_grid:
-        exp_config_data = {}
-        try:
-            exp_config_data = get_json_file_data(exp_json) if exp_json else {}
-        except (OSError, ValueError):
-            fre_logger.warning('could not read exp_json %s for the grid-label check', exp_json)
-        exp_grid_label = exp_config_data.get('grid_label')
-        grid_cv, _cv_path = load_cv(mip_tables_dir, exp_config_data, mip_era)
-        grid_cells_dir = find_emd_grid_cells_dir(mip_tables_dir)
+    grid_context = None
+    if check_dims and str(mip_era).upper() == 'CMIP7':
+        grid_context = _grid_check_context(exp_json, mip_tables_dir, mip_era)
 
     table_paths = mip_table_paths(mip_tables_dir, mip_era, table_names)
     # Restrict reads to selected tables. On archive/network filesystems, loading unrelated
@@ -237,51 +364,24 @@ def cmor_check_subtool(
     table_targets_by_name = {
         table_target['table_name']: table_target for table_target in selected_table_targets
     }
+    check_detail = _check_detail(check_staging, check_dims, check_output, check_attrs, check_range)
 
     for index, table_name in enumerate(table_names, start=1):
-        check_detail = 'mapping coverage'
-        if check_staging or check_dims or check_output or check_attrs or check_range:
-            enabled_checks = []
-            if check_staging:
-                enabled_checks.append('staging')
-            if check_dims:
-                enabled_checks.append('dimensions')
-            if check_output:
-                enabled_checks.append('output')
-            if check_attrs:
-                enabled_checks.append('attrs')
-            if check_range:
-                enabled_checks.append('range')
-            check_detail += f" and {'/'.join(enabled_checks)} input-file checks"
         fre_logger.info(
             'checking table %s/%s (%s): %s...',
             index, len(table_names), table_name, check_detail,
         )
         table_started_at = time.monotonic()
         table_target = table_targets_by_name.get(table_name)
-        ps_fallback = None
-        has_configured_freq = table_target is not None and (
-            table_target.get('freq') or any(
-                component.get('freq') for component in table_target.get('target_components') or []
-            )
-        )
-        if has_configured_freq:
-            ps_fallback = resolve_named_ps_source(table_target, table_targets, pp_dir,
-                                                  table_target.get('freq'))
-        grid_check = None
-        if check_grid:
-            grid_label = ((table_target or {}).get('gridding') or {}).get('grid_label') or exp_grid_label
-            if grid_label:
-                grid_check = {'grid_label': grid_label,
-                              'spec': grid_label_spec(grid_label, grid_cv, grid_cells_dir)}
         table_entry = build_table_report(
             table_paths[table_name], mip_era, varlists_by_table, show_mapped=show_mapped,
             pp_dir=pp_dir, table_target=table_target,
             check_staging=check_staging, check_dims=check_dims,
             check_output=check_output, check_attrs=check_attrs, check_range=check_range,
             output_files_index=output_files_index,
-            dmls_bin=dmls_bin, start=start, stop=stop, ps_fallback=ps_fallback,
-            grid_check=grid_check
+            dmls_bin=dmls_bin, start=start, stop=stop,
+            ps_fallback=_table_ps_fallback(table_target, table_targets, pp_dir),
+            grid_check=_table_grid_check(table_target, grid_context)
         )
         report[table_entry.pop('table_name')] = table_entry
         fre_logger.info(
@@ -289,16 +389,6 @@ def cmor_check_subtool(
             table_name, time.monotonic() - table_started_at,
         )
 
-    if json_output:
-        click.echo(json.dumps(report, indent=2)) # leave this as click.echo
-    else:
-        print_report(report, show_mapped=show_mapped,
-                     show_unmapped=show_unmapped, show_multi_mapped=show_multi_mapped)
-
-    if output_report is not None:
-        with open(output_report, 'w', encoding='utf-8') as handle:
-            json.dump(report, handle, indent=2)
-        fre_logger.info('wrote check report to %s', output_report)
-
+    _emit_report(report, json_output, output_report, show_mapped, show_unmapped, show_multi_mapped)
     fre_logger.info('complete in %.1fs', time.monotonic() - started_at)
     return report

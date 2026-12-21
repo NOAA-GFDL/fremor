@@ -202,6 +202,156 @@ def _coverage_finding(coverage: Optional[dict], common_span: Optional[tuple]) ->
     return text
 
 
+def _print_unmapped(unmapped: list, show_unmapped: bool) -> None:
+    """Print a table's UNMAPPED category, listing each variable or just a hint to list them.
+
+    :param unmapped: variables required by the table but not mapped from any component.
+    :param show_unmapped: if True, list every unmapped variable.
+    """
+    click.echo(_category_line(
+        'UNMAPPED', len(unmapped), 'required by the table, not mapped from any component'))
+    if unmapped:
+        if show_unmapped:
+            for var in unmapped:
+                click.echo(f'      - {var}')
+        else:
+            click.echo(click.style(
+                f'      pass --show-unmapped to list all {len(unmapped)}', dim=True))
+
+
+def _print_multiply_mapped(entry: dict, show_multi_mapped: bool) -> None:
+    """Print a table's MULTIPLY-MAPPED category, with each source's CMIP7 brand when known.
+
+    :param entry: the table's report entry.
+    :param show_multi_mapped: if True, list every multiply-mapped variable and its sources.
+    """
+    multiply_mapped = entry['multiply_mapped']
+    multiply_mapped_brands = entry.get('multiply_mapped_brands', {})
+    click.echo(_category_line(
+        'MULTIPLY-MAPPED', len(multiply_mapped),
+        'mapped from more than one component/diagnostic'))
+    if multiply_mapped:
+        if show_multi_mapped:
+            for var in sorted(multiply_mapped):
+                brands = multiply_mapped_brands.get(var)
+                locs = ', '.join(
+                    f"{comp}:{key}" + (f" ({brands[i] or 'brand unresolved'})" if brands else '')
+                    for i, (comp, key) in enumerate(multiply_mapped[var]))
+                click.echo(f'      - {var}: {locs}')
+        else:
+            click.echo(click.style(
+                f'      pass --show-multi-mapped to list all {len(multiply_mapped)}', dim=True))
+
+
+def _print_multi_brand(entry: dict, show_list: bool) -> None:
+    """Print a table's MULTI-BRAND category, if it has any multi-brand variables.
+
+    :param entry: the table's report entry.
+    :param show_list: if True, list every multi-brand variable and its branded sources.
+    """
+    multi_brand_mapped = entry.get('multi_brand_mapped', {})
+    if not multi_brand_mapped:
+        return
+    click.echo(_category_line(
+        'MULTI-BRAND', len(multi_brand_mapped),
+        'mapped from several components, each to a different CMIP7 brand',
+        nonzero_fg='green'))
+    if show_list:
+        for var in sorted(multi_brand_mapped):
+            locs = ', '.join(f'{comp}:{key} ({var}_{brand})'
+                             for comp, key, brand in multi_brand_mapped[var])
+            click.echo(f'      - {var}: {locs}')
+    else:
+        click.echo(click.style(
+            f'      pass --show-multi-mapped to list all {len(multi_brand_mapped)}',
+            dim=True))
+
+
+def _print_unknown_and_invalid(entry: dict) -> None:
+    """Print a table's UNKNOWN category and, if any, its INVALID varlist values.
+
+    :param entry: the table's report entry.
+    """
+    unknown_mapped = entry['unknown_mapped']
+    click.echo(_category_line(
+        'UNKNOWN', len(unknown_mapped),
+        'mapped values not defined in this MIP table -- possible typos', nonzero_fg='red'))
+    for var in unknown_mapped:
+        click.echo(f'      - {var}')
+
+    invalid_entries = entry.get('invalid_entries', [])
+    if invalid_entries:
+        click.echo(_category_line(
+            'INVALID', len(invalid_entries),
+            'varlist values that are neither a name nor a {name, reduce} object',
+            nonzero_fg='red'))
+        for invalid in invalid_entries:
+            click.echo(f"      - {invalid['component']}:{invalid['local_key']}: {invalid['error']}")
+
+
+def _print_mapped(entry: dict) -> None:
+    """Print a table's MAPPED category: each one-to-one mapping and its reduce method, if any.
+
+    :param entry: the table's report entry.
+    """
+    one_to_one = entry.get('one_to_one_mapped', {})
+    reduced = entry.get('reduce', {})
+    click.echo(_category_line(
+        'MAPPED', len(one_to_one), 'mapped from exactly one component/diagnostic',
+        nonzero_fg='green'))
+    for var in sorted(one_to_one):
+        comp, key = one_to_one[var]
+        suffix = f' (reduce={reduced[var]})' if var in reduced else ''
+        click.echo(f'      - {var}: {comp}:{key}{suffix}')
+
+
+def _print_files(files: dict) -> None:
+    """Print a table's FILES section: the time-coverage summary, then each variable with findings.
+
+    :param files: the table's 'files' report, keyed by variable.
+    """
+    click.echo('  ' + click.style('FILES', bold=True))
+    if not files:
+        click.echo(click.style('      no one-to-one-mapped or multi-brand variables to check',
+                               dim=True))
+    common_span = _print_coverage_summary(files)
+    for var in sorted(files):
+        var_entry = files[var]
+        findings = _file_findings(var_entry)
+        coverage_text = _coverage_finding(var_entry.get('coverage'), common_span)
+        if coverage_text is not None:
+            findings.insert(0, ('yellow', coverage_text))
+        if not findings:
+            continue
+        click.echo(f'    {var}')
+        for color, text in findings:
+            click.echo('      ' + click.style(text, fg=color))
+
+
+def _print_table_entry(table_name: str, entry: dict, show_mapped: bool,
+                       show_unmapped: bool, show_multi_mapped: bool) -> None:
+    """Print one MIP table's section of the report.
+
+    :param table_name: the MIP table's name.
+    :param entry: the table's report entry.
+    :param show_mapped: as for ``print_report``.
+    :param show_unmapped: as for ``print_report``.
+    :param show_multi_mapped: as for ``print_report``.
+    """
+    click.echo(click.style(f'[{table_name}]', bold=True, fg='cyan') +
+               click.style(f"  {entry['reference_var_count']} variables required by table",
+                           dim=True))
+    _print_unmapped(entry['unmapped'], show_unmapped)
+    _print_multiply_mapped(entry, show_multi_mapped)
+    _print_multi_brand(entry, show_multi_mapped or show_mapped)
+    _print_unknown_and_invalid(entry)
+    if show_mapped:
+        _print_mapped(entry)
+    files = entry.get('files')
+    if files is not None:
+        _print_files(files)
+
+
 def print_report(report: dict, show_mapped: bool = False,
                  show_unmapped: bool = False, show_multi_mapped: bool = False) -> None:
     """this function uses click.echo by design"""
@@ -209,99 +359,7 @@ def print_report(report: dict, show_mapped: bool = False,
         _print_exp_config_report(report[EXP_CONFIG_REPORT_KEY])
     table_names = sorted(name for name in report if name != EXP_CONFIG_REPORT_KEY)
     for table_index, table_name in enumerate(table_names):
-        entry = report[table_name]
         if table_index:
             click.echo()
-        click.echo(click.style(f'[{table_name}]', bold=True, fg='cyan') +
-                   click.style(f"  {entry['reference_var_count']} variables required by table",
-                               dim=True))
-
-        unmapped = entry['unmapped']
-        click.echo(_category_line(
-            'UNMAPPED', len(unmapped), 'required by the table, not mapped from any component'))
-        if unmapped:
-            if show_unmapped:
-                for var in unmapped:
-                    click.echo(f'      - {var}')
-            else:
-                click.echo(click.style(
-                    f'      pass --show-unmapped to list all {len(unmapped)}', dim=True))
-
-        multiply_mapped = entry['multiply_mapped']
-        multiply_mapped_brands = entry.get('multiply_mapped_brands', {})
-        click.echo(_category_line(
-            'MULTIPLY-MAPPED', len(multiply_mapped),
-            'mapped from more than one component/diagnostic'))
-        if multiply_mapped:
-            if show_multi_mapped:
-                for var in sorted(multiply_mapped):
-                    brands = multiply_mapped_brands.get(var)
-                    locs = ', '.join(
-                        f"{comp}:{key}" + (f" ({brands[i] or 'brand unresolved'})" if brands else '')
-                        for i, (comp, key) in enumerate(multiply_mapped[var]))
-                    click.echo(f'      - {var}: {locs}')
-            else:
-                click.echo(click.style(
-                    f'      pass --show-multi-mapped to list all {len(multiply_mapped)}', dim=True))
-
-        multi_brand_mapped = entry.get('multi_brand_mapped', {})
-        if multi_brand_mapped:
-            click.echo(_category_line(
-                'MULTI-BRAND', len(multi_brand_mapped),
-                'mapped from several components, each to a different CMIP7 brand',
-                nonzero_fg='green'))
-            if show_multi_mapped or show_mapped:
-                for var in sorted(multi_brand_mapped):
-                    locs = ', '.join(f'{comp}:{key} ({var}_{brand})'
-                                     for comp, key, brand in multi_brand_mapped[var])
-                    click.echo(f'      - {var}: {locs}')
-            else:
-                click.echo(click.style(
-                    f'      pass --show-multi-mapped to list all {len(multi_brand_mapped)}',
-                    dim=True))
-
-        unknown_mapped = entry['unknown_mapped']
-        click.echo(_category_line(
-            'UNKNOWN', len(unknown_mapped),
-            'mapped values not defined in this MIP table -- possible typos', nonzero_fg='red'))
-        for var in unknown_mapped:
-            click.echo(f'      - {var}')
-
-        invalid_entries = entry.get('invalid_entries', [])
-        if invalid_entries:
-            click.echo(_category_line(
-                'INVALID', len(invalid_entries),
-                'varlist values that are neither a name nor a {name, reduce} object',
-                nonzero_fg='red'))
-            for invalid in invalid_entries:
-                click.echo(f"      - {invalid['component']}:{invalid['local_key']}: {invalid['error']}")
-
-        if show_mapped:
-            one_to_one = entry.get('one_to_one_mapped', {})
-            reduced = entry.get('reduce', {})
-            click.echo(_category_line(
-                'MAPPED', len(one_to_one), 'mapped from exactly one component/diagnostic',
-                nonzero_fg='green'))
-            for var in sorted(one_to_one):
-                comp, key = one_to_one[var]
-                suffix = f' (reduce={reduced[var]})' if var in reduced else ''
-                click.echo(f'      - {var}: {comp}:{key}{suffix}')
-
-        files = entry.get('files')
-        if files is not None:
-            click.echo('  ' + click.style('FILES', bold=True))
-            if not files:
-                click.echo(click.style('      no one-to-one-mapped or multi-brand variables to check',
-                                       dim=True))
-            common_span = _print_coverage_summary(files)
-            for var in sorted(files):
-                var_entry = files[var]
-                findings = _file_findings(var_entry)
-                coverage_text = _coverage_finding(var_entry.get('coverage'), common_span)
-                if coverage_text is not None:
-                    findings.insert(0, ('yellow', coverage_text))
-                if not findings:
-                    continue
-                click.echo(f'    {var}')
-                for color, text in findings:
-                    click.echo('      ' + click.style(text, fg=color))
+        _print_table_entry(table_name, report[table_name], show_mapped,
+                           show_unmapped, show_multi_mapped)

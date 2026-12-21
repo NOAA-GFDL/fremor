@@ -121,6 +121,282 @@ def _load_staggered_grid(ds: nc.Dataset, statics_ds: nc.Dataset,
     }
 
 
+def _locate_statics_file(prev_path: Optional[str],
+                         ocean_statics_file: Optional[str],
+                         ocean_statics_dir: Optional[str]) -> str:
+    """
+    Find the ocean statics file: the gold (or explicitly selected) file first, then FRE-bronx.
+
+    :param prev_path: Hint path for the legacy FRE-bronx statics lookup.
+    :type prev_path: str, optional
+    :param ocean_statics_file: Explicit ocean statics source; disables the FRE-bronx fallback.
+    :type ocean_statics_file: str, optional
+    :param ocean_statics_dir: Scratch root for cached ocean statics; defaults to ``/net2/<user>``.
+    :type ocean_statics_dir: str, optional
+    :raises FileNotFoundError: If no statics file is found.
+    :return: Path to the located statics file.
+    :rtype: str
+    """
+    # An explicit selection must never silently fall back to another grid.
+    statics_file_path = None
+    try:
+        statics_file_path = find_gold_ocean_statics_file(
+            put_copy_here=ocean_statics_dir if ocean_statics_dir is not None else f'/net2/{getpass.getuser()}',
+            gold_file=ocean_statics_file)
+    except (OSError, FileNotFoundError) as exc:
+        if ocean_statics_file is not None:
+            raise
+        fre_logger.warning('gold statics lookup raised %s, trying FRE-bronx fallback', exc)
+
+    # fall back to the legacy FRE-bronx directory convention if gold statics was unavailable
+    if statics_file_path is None and prev_path is not None:
+        fre_logger.info('gold statics not available, falling back to find_statics_file')
+        statics_file_path = find_statics_file(prev_path)
+
+    fre_logger.info('statics_file_path is %s', statics_file_path)
+
+    if statics_file_path is None:
+        raise FileNotFoundError('statics file not found.')
+
+    fre_logger.info('statics file found.')
+    return statics_file_path
+
+
+def _stage_statics_file(statics_file_path: str, netcdf_file: str) -> str:
+    """
+    Copy the statics file next to the input NetCDF file.
+
+    :param statics_file_path: Path to the located statics file.
+    :type statics_file_path: str
+    :param netcdf_file: Path to the input NetCDF file being processed.
+    :type netcdf_file: str
+    :return: Path to the staged copy of the statics file.
+    :rtype: str
+    """
+    statics_file_name = Path(statics_file_path).name
+    put_statics_file_here = str(Path(netcdf_file).parent)
+    shutil.copy(statics_file_path, put_statics_file_here)
+
+    staged_path = put_statics_file_here + '/' + statics_file_name
+    fre_logger.info('statics file path is now: %s', staged_path)
+    return staged_path
+
+
+def _horizontal_axis_names(ds: nc.Dataset, local_var: Optional[str]) -> tuple:
+    """
+    Select the x (``xh``/``xq``) and y (``yh``/``yq``) dimension names of the data.
+
+    :param ds: Dataset being CMORized.
+    :type ds: netCDF4.Dataset
+    :param local_var: Variable whose dimensions are searched; the dataset's dimensions if omitted.
+    :type local_var: str, optional
+    :return: ``(x_name, y_name)``, each ``None`` if no matching dimension exists.
+    :rtype: tuple
+    """
+    dimensions = ds.variables[local_var].dimensions if local_var else ds.dimensions
+    x_name = next((name for name in ('xh', 'xq') if name in dimensions), None)
+    y_name = next((name for name in ('yh', 'yq') if name in dimensions), None)
+    return x_name, y_name
+
+
+def _read_h_axes(ds: nc.Dataset) -> tuple:
+    """
+    Read the h-point axes from the data, offsetting ``xh`` by +300.
+
+    :param ds: Dataset being CMORized.
+    :type ds: netCDF4.Dataset
+    :return: ``(yh, xh)`` arrays.
+    :rtype: tuple
+    """
+    fre_logger.info('reading yh, xh')
+    yh = from_ds_get_this(ds, 'yh')
+    xh = from_ds_get_this(ds, 'xh') + 300.
+
+    fre_logger.info('')
+    print_data_minmax(yh[:], 'yh')
+    print_data_minmax(xh[:], 'xh')
+    fre_logger.info('')
+    return yh, xh
+
+
+def _read_q_axes(statics_ds: nc.Dataset, yh_dim: int, xh_dim: int) -> tuple:
+    """
+    Read the statics q-point axes, offsetting ``xq`` by +300, and check them against the h axes.
+
+    :param statics_ds: Open ocean statics dataset.
+    :type statics_ds: netCDF4.Dataset
+    :param yh_dim: Length of the data's ``yh`` axis.
+    :type yh_dim: int
+    :param xh_dim: Length of the data's ``xh`` axis.
+    :type xh_dim: int
+    :raises ValueError: If ``hpoint_dim != qpoint_dim-1`` on either axis.
+    :return: ``(yq, xq)`` arrays.
+    :rtype: tuple
+    """
+    fre_logger.info('reading yq, xq from statics file')
+    yq = from_ds_get_this(statics_ds, 'yq')
+    xq = from_ds_get_this(statics_ds, 'xq') + 300.
+
+    fre_logger.info('')
+    print_data_minmax(yq, 'yq')
+    print_data_minmax(xq, 'xq')
+    fre_logger.info('')
+
+    xq_dim = len(xq)
+    yq_dim = len(yq)
+
+    if any( [yh_dim != (yq_dim - 1),
+             xh_dim != (xq_dim - 1)]):
+        raise ValueError(
+            'the number of h-point lat/lon coordinates is inconsistent with the number of\n'
+            'q-point lat/lon coordinates! i.e. ( hpoint_dim != qpoint_dim-1 )\n'
+            f'yh_dim = {yh_dim}\n'
+            f'xh_dim = {xh_dim}\n'
+            f'yq_dim = {yq_dim}\n'
+            f'xq_dim = {xq_dim}'
+        )
+    return yq, xq
+
+
+def _write_cell_centers(ds: nc.Dataset, statics_ds: nc.Dataset) -> tuple:
+    """
+    Write ``lat``/``lon`` from the statics ``geolat``/``geolon`` (lon offset by +300) into ``ds``.
+
+    :param ds: Dataset being CMORized; modified in-place.
+    :type ds: netCDF4.Dataset
+    :param statics_ds: Open ocean statics dataset.
+    :type statics_ds: netCDF4.Dataset
+    :return: ``(lat, lon)`` variables.
+    :rtype: tuple
+    """
+    # grab the lat/lon points, have shape (yh, xh)
+    fre_logger.info('reading geolat and geolon coordinates of cell centers from statics file')
+    statics_lat = from_ds_get_this(statics_ds, 'geolat')
+    statics_lon = from_ds_get_this(statics_ds, 'geolon') + 300.
+
+    fre_logger.info('')
+    print_data_minmax(statics_lat, 'statics_lat')
+    print_data_minmax(statics_lon, 'statics_lon')
+    fre_logger.info('')
+
+    # spherical lat and lon coords
+    fre_logger.info('creating lat and lon variables in temp file')
+    lat = ds.createVariable('lat', statics_lat.dtype, ('yh', 'xh'))
+    lon = ds.createVariable('lon', statics_lon.dtype, ('yh', 'xh'))
+    lat[:] = statics_lat[:]
+    lon[:] = statics_lon[:]
+
+    fre_logger.info('')
+    print_data_minmax(lat[:], 'lat')
+    print_data_minmax(lon[:], 'lon')
+    fre_logger.info('')
+    return lat, lon
+
+
+def _read_cell_corners(statics_ds: nc.Dataset) -> tuple:
+    """
+    Read the statics cell corners ``geolat_c``/``geolon_c``, offsetting lon by +300.
+
+    :param statics_ds: Open ocean statics dataset.
+    :type statics_ds: netCDF4.Dataset
+    :return: ``(lat_c, lon_c)`` arrays, shape ``(yh+1, xh+1)``.
+    :rtype: tuple
+    """
+    fre_logger.info('reading geolat and geolon coordinates of cell corners from statics file')
+    lat_c = from_ds_get_this(statics_ds, 'geolat_c')
+    lon_c = from_ds_get_this(statics_ds, 'geolon_c') + 300.
+    return lat_c, lon_c
+
+
+def _write_cell_bounds(ds: nc.Dataset, lat_c: np.ndarray, lon_c: np.ndarray) -> tuple:
+    """
+    Write ``lat_bnds``/``lon_bnds`` (NE, NW, SW, SE vertices) from the cell corners into ``ds``.
+
+    :param ds: Dataset being CMORized; modified in-place.
+    :type ds: netCDF4.Dataset
+    :param lat_c: Corner latitudes, shape ``(yh+1, xh+1)``.
+    :type lat_c: numpy.ndarray
+    :param lon_c: Corner longitudes, shape ``(yh+1, xh+1)``.
+    :type lon_c: numpy.ndarray
+    :return: ``(lat_bnds, lon_bnds)`` variables.
+    :rtype: tuple
+    """
+    fre_logger.info('')
+    print_data_minmax(lat_c, 'lat_c')
+    print_data_minmax(lon_c, 'lon_c')
+    fre_logger.info('')
+
+    # vertex
+    fre_logger.info('creating vertex dimension')
+    vertex = 4
+    ds.createDimension('vertex', vertex)
+
+    # lat and lon bnds
+    fre_logger.info('creating lat and lon bnds from geolat and geolon of corners')
+    lat_bnds = ds.createVariable('lat_bnds', lat_c.dtype, ('yh', 'xh', 'vertex'))
+    lat_bnds[:, :, 0] = lat_c[1:, 1:]  # NE corner
+    lat_bnds[:, :, 1] = lat_c[1:, :-1]  # NW corner
+    lat_bnds[:, :, 2] = lat_c[:-1, :-1]  # SW corner
+    lat_bnds[:, :, 3] = lat_c[:-1, 1:]  # SE corner
+
+    lon_bnds = ds.createVariable('lon_bnds', lon_c.dtype, ('yh', 'xh', 'vertex'))
+    lon_bnds[:, :, 0] = lon_c[1:, 1:]  # NE corner
+    lon_bnds[:, :, 1] = lon_c[1:, :-1]  # NW corner
+    lon_bnds[:, :, 2] = lon_c[:-1, :-1]  # SW corner
+    lon_bnds[:, :, 3] = lon_c[:-1, 1:]  # SE corner
+
+    fre_logger.info('')
+    print_data_minmax(lat_bnds[:], 'lat_bnds')
+    print_data_minmax(lon_bnds[:], 'lon_bnds')
+    fre_logger.info('')
+    return lat_bnds, lon_bnds
+
+
+def _write_h_axis_bounds(ds: nc.Dataset, yq: np.ndarray, xq: np.ndarray,
+                         yh_dim: int, xh_dim: int) -> tuple:
+    """
+    Write ``yh_bnds``/``xh_bnds`` into ``ds`` from consecutive q-point coordinates.
+
+    :param ds: Dataset being CMORized; modified in-place.
+    :type ds: netCDF4.Dataset
+    :param yq: q-point y coordinates.
+    :type yq: numpy.ndarray
+    :param xq: q-point x coordinates (offset by +300).
+    :type xq: numpy.ndarray
+    :param yh_dim: Length of the ``yh`` axis.
+    :type yh_dim: int
+    :param xh_dim: Length of the ``xh`` axis.
+    :type xh_dim: int
+    :return: ``(yh_bnds, xh_bnds)`` variables.
+    :rtype: tuple
+    """
+    fre_logger.info('creating yh_bnds, xh_bnds from yq, xq')
+
+    # time-series files bring 'nv' along with their time_bnds; a static file has no time axis
+    if 'nv' not in ds.dimensions:
+        ds.createDimension('nv', 2)
+
+    yh_bnds = ds.createVariable('yh_bnds', yq.dtype, ('yh', 'nv'))
+    for i in range(0, yh_dim):
+        yh_bnds[i, 0] = yq[i]
+        yh_bnds[i, 1] = yq[i + 1]
+
+    xh_bnds = ds.createVariable('xh_bnds', xq.dtype, ('xh', 'nv'))
+    for i in range(0, xh_dim):
+        xh_bnds[i, 0] = xq[i]
+        xh_bnds[i, 1] = xq[i + 1]
+        if i % 200 == 0:
+            fre_logger.info('AFTER assignment: xh_bnds[%d][0] = %s', i, xh_bnds[i][0])
+            fre_logger.info('AFTER assignment: xh_bnds[%d][1] = %s', i, xh_bnds[i][1])
+            fre_logger.info('type(xh_bnds[%d][1]) = %s', i, type(xh_bnds[i][1]))
+
+    fre_logger.info('')
+    print_data_minmax(yh_bnds[:], 'yh_bnds')
+    print_data_minmax(xh_bnds[:], 'xh_bnds')
+    fre_logger.info('')
+    return yh_bnds, xh_bnds
+
+
 def load_tripolar_grid( ds: nc.Dataset,
                         netcdf_file: str,
                         prev_path: Optional[str] = None,
@@ -173,43 +449,13 @@ def load_tripolar_grid( ds: nc.Dataset,
     """
     fre_logger.info('netcdf_file is %s', netcdf_file)
 
-    # An explicit selection must never silently fall back to another grid.
-    statics_file_path = None
-    try:
-        statics_file_path = find_gold_ocean_statics_file(
-            put_copy_here=ocean_statics_dir if ocean_statics_dir is not None else f'/net2/{getpass.getuser()}',
-            gold_file=ocean_statics_file)
-    except (OSError, FileNotFoundError) as exc:
-        if ocean_statics_file is not None:
-            raise
-        fre_logger.warning('gold statics lookup raised %s, trying FRE-bronx fallback', exc)
-
-    # fall back to the legacy FRE-bronx directory convention if gold statics was unavailable
-    if statics_file_path is None and prev_path is not None:
-        fre_logger.info('gold statics not available, falling back to find_statics_file')
-        statics_file_path = find_statics_file(prev_path)
-
-    fre_logger.info('statics_file_path is %s', statics_file_path)
-
-    if statics_file_path is None:
-        raise FileNotFoundError('statics file not found.')
-
-    fre_logger.info('statics file found.')
-
-    statics_file_name = Path(statics_file_path).name
-    put_statics_file_here = str(Path(netcdf_file).parent)
-    shutil.copy(statics_file_path, put_statics_file_here)
-    del statics_file_path
-
-    statics_file_path = put_statics_file_here + '/' + statics_file_name
-    fre_logger.info('statics file path is now: %s', statics_file_path)
+    statics_file_path = _locate_statics_file(prev_path, ocean_statics_file, ocean_statics_dir)
+    statics_file_path = _stage_statics_file(statics_file_path, netcdf_file)
 
     # statics file read
     statics_ds = nc.Dataset(statics_file_path, 'r')
 
-    dimensions = ds.variables[local_var].dimensions if local_var else ds.dimensions
-    x_name = next((name for name in ('xh', 'xq') if name in dimensions), None)
-    y_name = next((name for name in ('yh', 'yq') if name in dimensions), None)
+    x_name, y_name = _horizontal_axis_names(ds, local_var)
     if x_name is None or y_name is None:
         statics_ds.close()
         raise ValueError('tripolar data requires both an xh/xq and a yh/yq dimension')
@@ -219,126 +465,17 @@ def load_tripolar_grid( ds: nc.Dataset,
         finally:
             statics_ds.close()
 
-    # grab the h-point lat and lon
-    fre_logger.info('reading yh, xh')
-    yh = from_ds_get_this(ds, 'yh')
-    xh = from_ds_get_this(ds, 'xh') + 300.
-
-    fre_logger.info('')
-    print_data_minmax(yh[:], 'yh')
-    print_data_minmax(xh[:], 'xh')
-    fre_logger.info('')
-
+    yh, xh = _read_h_axes(ds)
     yh_dim = len(yh)
     xh_dim = len(xh)
+    yq, xq = _read_q_axes(statics_ds, yh_dim, xh_dim)
 
-    # read the q-point native-grid lat lon points
-    fre_logger.info('reading yq, xq from statics file')
-    yq = from_ds_get_this(statics_ds, 'yq')
-    xq = from_ds_get_this(statics_ds, 'xq') + 300.
-
-    fre_logger.info('')
-    print_data_minmax(yq, 'yq')
-    print_data_minmax(xq, 'xq')
-    fre_logger.info('')
-
-    xq_dim = len(xq)
-    yq_dim = len(yq)
-
-    if any( [yh_dim != (yq_dim - 1),
-             xh_dim != (xq_dim - 1)]):
-        raise ValueError(
-            'the number of h-point lat/lon coordinates is inconsistent with the number of\n'
-            'q-point lat/lon coordinates! i.e. ( hpoint_dim != qpoint_dim-1 )\n'
-            f'yh_dim = {yh_dim}\n'
-            f'xh_dim = {xh_dim}\n'
-            f'yq_dim = {yq_dim}\n'
-            f'xq_dim = {xq_dim}'
-        )
-
-
-    # grab the lat/lon points, have shape (yh, xh)
-    fre_logger.info('reading geolat and geolon coordinates of cell centers from statics file')
-    statics_lat = from_ds_get_this(statics_ds, 'geolat')
-    statics_lon = from_ds_get_this(statics_ds, 'geolon') + 300.
-
-    fre_logger.info('')
-    print_data_minmax(statics_lat, 'statics_lat')
-    print_data_minmax(statics_lon, 'statics_lon')
-    fre_logger.info('')
-
-    # spherical lat and lon coords
-    fre_logger.info('creating lat and lon variables in temp file')
-    lat = ds.createVariable('lat', statics_lat.dtype, ('yh', 'xh'))
-    lon = ds.createVariable('lon', statics_lon.dtype, ('yh', 'xh'))
-    lat[:] = statics_lat[:]
-    lon[:] = statics_lon[:]
-
-    fre_logger.info('')
-    print_data_minmax(lat[:], 'lat')
-    print_data_minmax(lon[:], 'lon')
-    fre_logger.info('')
-
-    # grab the corners of the cells, should have shape (yh+1, xh+1)
-    fre_logger.info('reading geolat and geolon coordinates of cell corners from statics file')
-    lat_c = from_ds_get_this(statics_ds, 'geolat_c')
-    lon_c = from_ds_get_this(statics_ds, 'geolon_c') + 300.
+    lat, lon = _write_cell_centers(ds, statics_ds)
+    lat_c, lon_c = _read_cell_corners(statics_ds)
     statics_ds.close()
+    lat_bnds, lon_bnds = _write_cell_bounds(ds, lat_c, lon_c)
 
-    fre_logger.info('')
-    print_data_minmax(lat_c, 'lat_c')
-    print_data_minmax(lon_c, 'lon_c')
-    fre_logger.info('')
-
-    # vertex
-    fre_logger.info('creating vertex dimension')
-    vertex = 4
-    ds.createDimension('vertex', vertex)
-
-    # lat and lon bnds
-    fre_logger.info('creating lat and lon bnds from geolat and geolon of corners')
-    lat_bnds = ds.createVariable('lat_bnds', lat_c.dtype, ('yh', 'xh', 'vertex'))
-    lat_bnds[:, :, 0] = lat_c[1:, 1:]  # NE corner
-    lat_bnds[:, :, 1] = lat_c[1:, :-1]  # NW corner
-    lat_bnds[:, :, 2] = lat_c[:-1, :-1]  # SW corner
-    lat_bnds[:, :, 3] = lat_c[:-1, 1:]  # SE corner
-
-    lon_bnds = ds.createVariable('lon_bnds', lon_c.dtype, ('yh', 'xh', 'vertex'))
-    lon_bnds[:, :, 0] = lon_c[1:, 1:]  # NE corner
-    lon_bnds[:, :, 1] = lon_c[1:, :-1]  # NW corner
-    lon_bnds[:, :, 2] = lon_c[:-1, :-1]  # SW corner
-    lon_bnds[:, :, 3] = lon_c[:-1, 1:]  # SE corner
-
-    fre_logger.info('')
-    print_data_minmax(lat_bnds[:], 'lat_bnds')
-    print_data_minmax(lon_bnds[:], 'lon_bnds')
-    fre_logger.info('')
-
-    # create h-point bounds from the q-point lat lons
-    fre_logger.info('creating yh_bnds, xh_bnds from yq, xq')
-
-    # time-series files bring 'nv' along with their time_bnds; a static file has no time axis
-    if 'nv' not in ds.dimensions:
-        ds.createDimension('nv', 2)
-
-    yh_bnds = ds.createVariable('yh_bnds', yq.dtype, ('yh', 'nv'))
-    for i in range(0, yh_dim):
-        yh_bnds[i, 0] = yq[i]
-        yh_bnds[i, 1] = yq[i + 1]
-
-    xh_bnds = ds.createVariable('xh_bnds', xq.dtype, ('xh', 'nv'))
-    for i in range(0, xh_dim):
-        xh_bnds[i, 0] = xq[i]
-        xh_bnds[i, 1] = xq[i + 1]
-        if i % 200 == 0:
-            fre_logger.info('AFTER assignment: xh_bnds[%d][0] = %s', i, xh_bnds[i][0])
-            fre_logger.info('AFTER assignment: xh_bnds[%d][1] = %s', i, xh_bnds[i][1])
-            fre_logger.info('type(xh_bnds[%d][1]) = %s', i, type(xh_bnds[i][1]))
-
-    fre_logger.info('')
-    print_data_minmax(yh_bnds[:], 'yh_bnds')
-    print_data_minmax(xh_bnds[:], 'xh_bnds')
-    fre_logger.info('')
+    yh_bnds, xh_bnds = _write_h_axis_bounds(ds, yq, xq, yh_dim, xh_dim)
 
     return {
         'lat':     lat,

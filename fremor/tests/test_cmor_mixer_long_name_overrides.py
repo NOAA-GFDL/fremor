@@ -2,7 +2,7 @@
 
 import json
 
-from fremor import cmor_mixer
+from fremor import cmor_rewrite
 
 
 def test_cmip7_seaice_long_name_override_uses_table_variable_brand_frequency_and_region(
@@ -16,12 +16,12 @@ def test_cmip7_seaice_long_name_override_uses_table_variable_brand_frequency_and
     }), encoding='utf-8')
     calls = []
     monkeypatch.setattr(
-        cmor_mixer.cmor,
+        cmor_rewrite.cmor,
         'set_variable_attribute',
         lambda *args: calls.append(args),
     )
 
-    cmor_mixer._set_cmip7_seaice_long_name_override(
+    cmor_rewrite._set_cmip7_seaice_long_name_override(
         1, 'seaIce', 'siarea', 'tavg-u-hm-u', 'mon', 'nh', str(tmp_path / 'CMIP7_seaIce.json')
     )
 
@@ -32,12 +32,12 @@ def test_cmip7_seaice_long_name_override_skips_other_tables(tmp_path, monkeypatc
     """Do not apply a sea-ice override while processing another table."""
     calls = []
     monkeypatch.setattr(
-        cmor_mixer.cmor,
+        cmor_rewrite.cmor,
         'set_variable_attribute',
         lambda *args: calls.append(args),
     )
 
-    cmor_mixer._set_cmip7_seaice_long_name_override(
+    cmor_rewrite._set_cmip7_seaice_long_name_override(
         1, 'ocean', 'siarea', 'tavg-u-hm-u', 'mon', 'nh', str(tmp_path / 'CMIP7_ocean.json')
     )
 
@@ -54,12 +54,12 @@ def test_cmip7_seaice_long_name_override_skips_empty_values(tmp_path, monkeypatc
     }), encoding='utf-8')
     calls = []
     monkeypatch.setattr(
-        cmor_mixer.cmor,
+        cmor_rewrite.cmor,
         'set_variable_attribute',
         lambda *args: calls.append(args),
     )
 
-    cmor_mixer._set_cmip7_seaice_long_name_override(
+    cmor_rewrite._set_cmip7_seaice_long_name_override(
         1, 'seaIce', 'siarea', 'tavg-u-hm-u', 'mon', 'nh', str(tmp_path / 'CMIP7_seaIce.json')
     )
 
